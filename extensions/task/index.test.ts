@@ -40,6 +40,7 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
   const exec = vi.fn();
 
   const pi = {
+    events: { emit: vi.fn() },
     on: (name: string, handler: EventHandler) => {
       handlers.set(name, [...(handlers.get(name) ?? []), handler]);
       return () => {};

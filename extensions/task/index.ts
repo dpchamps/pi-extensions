@@ -351,6 +351,14 @@ export default function taskExtension(
       (active.kind === "goal" && active.phase === "planning")
     )
       return;
+    let watcherPending = false;
+    pi.events.emit("watcher-await:has-pending-work", (pending: boolean) => {
+      watcherPending ||= pending;
+    });
+    if (watcherPending) {
+      setStatus(ctx, `↻ task ${active.kind} waiting for watcher jobs`);
+      return;
+    }
     if (!event.aborted && active.pendingPrompt !== undefined) {
       sendPrompt(ctx, active, active.pendingPrompt);
       return;

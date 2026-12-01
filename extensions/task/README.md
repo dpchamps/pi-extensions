@@ -31,6 +31,8 @@ Examples:
 
 Chat messages are delivered normally and **do not cancel the task**. Use `/task cancel` to cancel the active loop, abort any in-progress verifier or goal checker, and interrupt the main agent if it is running. Interrupting an individual agent run (for example with Escape) resumes the task rather than cancelling it. A new task cannot start until the current task ends or is cancelled.
 
+With `watcher-await` loaded, Task waits for outstanding jobs in the session and lets the agent handle their completion notices before verifying or continuing.
+
 ## Oracle (default)
 
 An independent command decides whether the task is complete:
