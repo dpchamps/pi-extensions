@@ -19,17 +19,26 @@ import {
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import task from "../task/index.js";
 import watcherAwait from "./index.js";
 
 let cwd: string;
 let runtime: AgentSessionRuntime | undefined;
 const errors: unknown[] = [];
 const setWidget = vi.fn<ExtensionUIContext["setWidget"]>();
+const setStatus = vi.fn<ExtensionUIContext["setStatus"]>();
 const select = vi.fn<ExtensionUIContext["select"]>();
 const confirm = vi.fn<ExtensionUIContext["confirm"]>();
 const notify = vi.fn<ExtensionUIContext["notify"]>();
 const ui = new Proxy(
-  { setWidget, select, confirm, notify },
+  {
+    setWidget,
+    setStatus,
+    select,
+    confirm,
+    notify,
+    theme: { fg: (_color: string, text: string) => text },
+  },
   {
     get: (obj, key) => (key in obj ? obj[key as keyof typeof obj] : () => {}),
   },
@@ -142,6 +151,48 @@ async function childPid() {
 }
 
 describe.skipIf(process.platform === "win32")("watcher-await with Pi", () => {
+  it("lets Task verify once the watcher result has been handled", async () => {
+    const { session, faux, notices } = await harness("rpc", task);
+    faux.setResponses([
+      fauxAssistantMessage(
+        fauxToolCall("watcher_await", {
+          command: "while [ ! -e release ]; do sleep 0.02; done; touch ready",
+          timeout_seconds: 5,
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("I'll wait for the result."),
+      fauxAssistantMessage("The work is ready."),
+    ]);
+    const settled = vi.fn();
+    session.subscribe((event) => {
+      if (event.type === "agent_settled") settled();
+    });
+    await session.prompt(
+      '/task --verify "printf x >> checks; test -f ready" Finish the job',
+    );
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledOnce());
+    expect(setStatus).toHaveBeenLastCalledWith(
+      "task",
+      "↻ task oracle waiting for watcher jobs",
+    );
+    await expect(readFile(join(cwd, "checks"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(notices()).toHaveLength(0);
+
+    await writeFile(join(cwd, "release"), "");
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(2));
+    expect(notify).toHaveBeenCalledWith(
+      "Task oracle: verification passed after 1 run(s)",
+      "info",
+    );
+    expect(await readFile(join(cwd, "checks"), "utf8")).toBe("x");
+    expect(
+      session.messages.filter((message) => message.role === "user"),
+    ).toHaveLength(1);
+  });
+
   it("returns before completion, leaves Pi available, and wakes exactly once with the result", async () => {
     const { session, faux, start, notices } = await harness();
     expect(session.systemPrompt).toContain("Pi will wake you with the result");

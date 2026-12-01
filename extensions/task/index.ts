@@ -25,6 +25,7 @@ import {
 import { inheritedArgs } from "../background-command/launch.js";
 
 const VERIFY_TIMEOUT_MS = 10 * 60 * 1000;
+const STALL_RECOVERY = "Stall recovery.";
 const FOCUS_COMPACT_PERCENT = 60;
 const MAX_FEEDBACK_LENGTH = 8000;
 
@@ -34,6 +35,7 @@ const USAGE = [
   '  /task --verify "<command>" <prompt>                    # oracle (default)',
   "  /task --focus [--limit <runs>] <prompt>",
   "  /task --goal <prompt>",
+  "  --detect-stall=15m                                  # opt in with a duration (d, m, or s)",
   `  /task reviewer                                       # open reviewer output (${REVIEWER_KEY_HINT})`,
   "  /task cancel                                         # cancel the active task",
 ].join("\n");
@@ -44,6 +46,7 @@ interface BaseTask {
   runs: number;
   settling: boolean;
   pendingPrompt?: string;
+  readonly stallTimeout: TaskRequest["stallTimeout"];
   controller: AbortController;
 }
 
@@ -104,6 +107,7 @@ function makeTask(parsed: TaskRequest): ActiveTask {
     prompt: parsed.prompt,
     runs: 0,
     settling: false,
+    stallTimeout: parsed.stallTimeout,
     controller: new AbortController(),
   };
   if (parsed.kind === "oracle")
@@ -116,6 +120,149 @@ function makeTask(parsed: TaskRequest): ActiveTask {
 function runLabel(task: ActiveTask, run: number): string {
   if (task.kind === "focus" && task.limit) return `${run}/${task.limit}`;
   return String(run);
+}
+
+type StallRun =
+  | { kind: "idle" }
+  | { kind: "dispatched"; task: ActiveTask; prompt: string }
+  | { kind: "starting" | "running"; task: ActiveTask };
+
+type StallState =
+  | StallRun
+  | { kind: "paused"; run: StallRun }
+  | {
+      kind: "monitoring";
+      task: ActiveTask;
+      timeout: ReturnType<typeof setTimeout>;
+      signal: AbortSignal | undefined;
+    };
+
+class StallWatcher {
+  private state: StallState = { kind: "idle" };
+  private discardedRecovery: string | null = null;
+
+  constructor(
+    pi: ExtensionAPI,
+    private readonly onStall: (ctx: ExtensionContext, task: ActiveTask) => void,
+  ) {
+    // Pi can deliver unrelated chat before a prompt sent during settlement.
+    pi.on("input", (event) => {
+      if (event.streamingBehavior !== undefined) return;
+      const run = this.run;
+      if (run.kind === "starting") this.setRun({ kind: "idle" });
+      if (event.source !== "extension") return;
+
+      if (run.kind === "dispatched" && event.text === run.prompt) {
+        this.setRun({ kind: "starting", task: run.task });
+      } else if (event.text === this.discardedRecovery) {
+        // A queued recovery can reach input after /task cancel.
+        this.discardedRecovery = null;
+        return { action: "handled" };
+      }
+    });
+    pi.on("before_agent_start", (event) => {
+      const run = this.run;
+      if (event.messageType === "user" && run.kind === "starting")
+        this.setRun({ kind: "running", task: run.task });
+      else if (run.kind !== "dispatched") this.setRun({ kind: "idle" });
+    });
+    pi.on("agent_start", (_event, ctx) => this.startTimer(ctx));
+    pi.on("message_end", this.progress);
+    pi.on("message_update", ({ assistantMessageEvent }) => {
+      if ("delta" in assistantMessageEvent && assistantMessageEvent.delta)
+        this.progress();
+    });
+    pi.on("tool_execution_update", ({ partialResult }) => {
+      if (partialResult?.content?.length) this.progress();
+    });
+    pi.on("tool_execution_end", this.progress);
+    pi.on("ui_prompt_start", () => {
+      const run = this.run;
+      this.transition({
+        kind: "paused",
+        run:
+          run.kind === "monitoring" ? { kind: "running", task: run.task } : run,
+      });
+    });
+    pi.on("ui_prompt_end", (_event, ctx) => {
+      if (this.state.kind === "paused") this.transition(this.state.run);
+      this.startTimer(ctx);
+    });
+    pi.on("session_shutdown", () => {
+      this.reset();
+      if (this.state.kind === "paused") this.transition({ kind: "idle" });
+    });
+  }
+
+  trackDispatch(task: ActiveTask, prompt: string) {
+    if (!task.stallTimeout) return;
+    this.setRun({ kind: "dispatched", task, prompt });
+  }
+
+  get recoveryQueued(): boolean {
+    const run = this.run;
+    return run.kind === "dispatched" && run.prompt.startsWith(STALL_RECOVERY);
+  }
+
+  reset() {
+    const run = this.run;
+    if (run.kind === "dispatched" && run.prompt.startsWith(STALL_RECOVERY))
+      this.discardedRecovery = run.prompt;
+    this.setRun({ kind: "idle" });
+  }
+
+  settle() {
+    const run = this.run;
+    if (run.kind === "running" || run.kind === "monitoring")
+      this.setRun({ kind: "idle" });
+  }
+
+  private get run() {
+    return this.state.kind === "paused" ? this.state.run : this.state;
+  }
+
+  private setRun(run: StallRun) {
+    this.transition(
+      this.state.kind === "paused" ? { kind: "paused", run } : run,
+    );
+  }
+
+  private transition(next: StallState) {
+    if (this.state.kind === "monitoring") {
+      clearTimeout(this.state.timeout);
+      this.state.signal?.removeEventListener("abort", this.disarm);
+    }
+    this.state = next;
+  }
+
+  private startTimer(ctx: ExtensionContext) {
+    const state = this.state;
+    if (state.kind !== "running" && state.kind !== "monitoring") return;
+    const { task } = state;
+    if (!task.stallTimeout || task.pendingPrompt) return;
+    const signal = ctx.signal;
+    if (signal?.aborted) {
+      this.disarm();
+      return;
+    }
+    const timeout = setTimeout(() => {
+      if (this.state.kind !== "monitoring" || this.state.timeout !== timeout)
+        return;
+      this.disarm();
+      if (!ctx.isIdle()) this.onStall(ctx, task);
+    }, task.stallTimeout.ms).unref();
+    this.transition({ kind: "monitoring", task, timeout, signal });
+    signal?.addEventListener("abort", this.disarm, { once: true });
+  }
+
+  private progress = () => {
+    if (this.state.kind === "monitoring") this.state.timeout.refresh();
+  };
+
+  private disarm = () => {
+    if (this.state.kind === "monitoring")
+      this.setRun({ kind: "running", task: this.state.task });
+  };
 }
 
 export default function taskExtension(
@@ -156,6 +303,7 @@ export default function taskExtension(
     );
 
   const dispose = (active: ActiveTask) => {
+    watcher.reset();
     active.controller.abort();
     if (active.kind === "goal") {
       active.display?.clear();
@@ -175,6 +323,18 @@ export default function taskExtension(
     notify(ctx, message, type);
     setStatus(ctx);
   };
+
+  const watcher = new StallWatcher(pi, (ctx, active) => {
+    if (task !== active || !active.stallTimeout) return;
+    const { label } = active.stallTimeout;
+    active.pendingPrompt = `${STALL_RECOVERY} The task made no progress for ${label}, so Pi interrupted the run. Check what completed and continue from there. If a tool was stuck, try a bounded alternative or give it an explicit timeout.`;
+    notify(
+      ctx,
+      `Task ${active.kind}: no progress for ${label}. Interrupting to recover.`,
+      "warning",
+    );
+    ctx.abort();
+  });
 
   const setWorkingStatus = (
     ctx: ExtensionContext,
@@ -232,6 +392,7 @@ export default function taskExtension(
       return;
     }
     active.pendingPrompt = undefined;
+    watcher.trackDispatch(active, prompt);
     pi.sendUserMessage(prompt);
   };
 
@@ -241,13 +402,15 @@ export default function taskExtension(
     aborted: boolean,
   ) => {
     if (aborted) {
-      // Interrupting one agent run is not task cancellation. Only /task cancel
-      // clears the loop; an interrupted run resumes without verifying partial work.
-      notify(
-        ctx,
-        `Task ${active.kind}: agent run interrupted; resuming. Use /task cancel to cancel the task.`,
-        "warning",
-      );
+      if (
+        !active.stallTimeout ||
+        !active.pendingPrompt?.startsWith(STALL_RECOVERY)
+      )
+        notify(
+          ctx,
+          `Task ${active.kind}: agent run interrupted; resuming. Use /task cancel to cancel the task.`,
+          "warning",
+        );
       setWorkingStatus(ctx, active, active.runs + 1);
       sendPrompt(ctx, active, active.pendingPrompt ?? active.prompt);
       return;
@@ -342,15 +505,25 @@ export default function taskExtension(
   };
 
   pi.on("agent_settled", (event, ctx) => {
+    watcher.settle();
     const active = task;
     // Ignore incidental chat runs during planning and serialize verification
     // across runs, including when chat finishes during a checker operation.
     if (
       !active ||
       active.settling ||
+      watcher.recoveryQueued ||
       (active.kind === "goal" && active.phase === "planning")
     )
       return;
+    let watcherPending = false;
+    pi.events.emit("watcher-await:has-pending-work", (pending: boolean) => {
+      watcherPending ||= pending;
+    });
+    if (watcherPending) {
+      setStatus(ctx, `↻ task ${active.kind} waiting for watcher jobs`);
+      return;
+    }
     if (!event.aborted && active.pendingPrompt !== undefined) {
       sendPrompt(ctx, active, active.pendingPrompt);
       return;
