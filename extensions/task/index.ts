@@ -153,9 +153,11 @@ class StallWatcher {
       if (event.source !== "extension") return;
 
       if (run.kind === "dispatched" && event.text === run.prompt) {
+        // Pi has received the prompt Task sent. before_agent_start claims the run.
         this.setRun({ kind: "starting", task: run.task });
       } else if (event.text === this.discardedRecovery) {
-        // A queued recovery can reach input after /task cancel.
+        // /task cancel can leave a recovery prompt in Pi's queue.
+        // Drop that exact prompt once, before it starts a new run.
         this.discardedRecovery = null;
         return { action: "handled" };
       }
