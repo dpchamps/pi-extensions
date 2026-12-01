@@ -5,10 +5,7 @@ export interface ParsedTaskArgs {
   prompt: string;
   verify?: string;
   limit?: number;
-  stallTimeout?: { ms: number; label: string };
 }
-
-const STALL_UNITS = { d: 86_400_000, m: 60_000, s: 1000 };
 
 export type TaskArgsResult =
   | { ok: true; value: ParsedTaskArgs }
@@ -97,7 +94,6 @@ export function parseTaskArgs(input: string): TaskArgsResult {
   let kindWasSet = false;
   let verify: string | undefined;
   let limit: number | undefined;
-  let stallTimeout: ParsedTaskArgs["stallTimeout"];
   let optionsEnded = false;
   const promptParts: string[] = [];
 
@@ -135,6 +131,7 @@ export function parseTaskArgs(input: string): TaskArgsResult {
       optionsEnded = true;
       continue;
     }
+
     if (token === "--oracle" || token === "--focus" || token === "--goal") {
       const error = setKind(token.slice(2));
       if (error) return { ok: false, error };
@@ -184,29 +181,6 @@ export function parseTaskArgs(input: string): TaskArgsResult {
           return { ok: false, error: "--limit must be a positive integer" };
         continue;
       }
-      if (name === "--detect-stall") {
-        if (stallTimeout)
-          return {
-            ok: false,
-            error: "--detect-stall was specified more than once",
-          };
-        const taken = takeValue(name, inline, index);
-        if (taken.error) return { ok: false, error: taken.error };
-        const label = taken.value!;
-        const match = /^(\d+)([dms])$/.exec(label);
-        const ms = match
-          ? Number(match[1]) * STALL_UNITS[match[2] as keyof typeof STALL_UNITS]
-          : 0;
-        if (ms <= 0 || ms > 2_147_483_647)
-          return {
-            ok: false,
-            error:
-              "--detect-stall requires a positive duration in d, m, or s, up to 2147483s",
-          };
-        stallTimeout = { ms, label };
-        index = taken.next;
-        continue;
-      }
       return { ok: false, error: `unknown flag ${JSON.stringify(rawName)}` };
     }
 
@@ -230,5 +204,5 @@ export function parseTaskArgs(input: string): TaskArgsResult {
       return { ok: false, error: "--limit is only valid for focus tasks" };
   }
 
-  return { ok: true, value: { kind, prompt, verify, limit, stallTimeout } };
+  return { ok: true, value: { kind, prompt, verify, limit } };
 }

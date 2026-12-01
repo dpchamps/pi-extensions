@@ -33,16 +33,6 @@ Chat messages are delivered normally and **do not cancel the task**. Use `/task 
 
 With `watcher-await` loaded, Task waits for outstanding jobs in the session and lets the agent handle their completion notices before verifying or continuing.
 
-## Stall recovery
-
-Stall recovery is off by default, including in guided setup. Add `--detect-stall=15m` to enable it for one task of any type. Use a positive whole number followed by `d` (days), `m` (minutes), or `s` (seconds).
-
-```text
-/task --verify "npm test" --detect-stall=15m fix the failing tests
-```
-
-If the main agent's task run goes that long without progress, Task interrupts it and prompts the agent to continue from the last completed work. Assistant output, tool output, and completed messages or tool calls reset the timer. It pauses while Pi waits for user input. Oracle verifies after the agent finishes the recovery run.
-
 ## Oracle (default)
 
 An independent command decides whether the task is complete:
@@ -55,7 +45,7 @@ when the agent settles:
   non-zero   → send the original prompt again
 ```
 
-Oracle tasks require `--verify`. They have no run limit and continue until verification passes, the verifier times out, or the task stops.
+Oracle tasks require `--verify`. They do not have a run limit; they continue until verification passes, verification times out, or the user stops them.
 
 Unlike the previous implementation, failing command output is **not** sent to the agent. The exact initial prompt is repeated instead.
 

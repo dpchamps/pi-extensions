@@ -52,25 +52,6 @@ describe("parseTaskArgs", () => {
     });
   });
 
-  it.each([
-    ["1d", 86_400_000],
-    ["15m", 900_000],
-    ["5s", 5000],
-  ])("parses a stall duration of %s", (label, ms) => {
-    expect(parseTaskArgs(`--focus --detect-stall=${label} work`)).toMatchObject(
-      {
-        ok: true,
-        value: { stallTimeout: { ms, label } },
-      },
-    );
-  });
-
-  it.each(["0s", "1h", "25d"])("rejects a stall duration of %s", (value) => {
-    expect(parseTaskArgs(`--focus --detect-stall=${value} work`).ok).toBe(
-      false,
-    );
-  });
-
   it("restricts verifier and limit flags to their task types", () => {
     expect(parseTaskArgs("--focus --verify true keep working")).toEqual({
       ok: false,

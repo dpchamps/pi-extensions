@@ -2,7 +2,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import taskExtension from "./index.js";
 import type { GoalChecker } from "./goal-checker.js";
 import { getKeybindings, type Component } from "@earendil-works/pi-tui";
@@ -123,10 +123,8 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
   } as unknown as ExtensionContext;
 
   const emit = async (name: string, event: unknown = {}) => {
-    let result: unknown;
     for (const handler of handlers.get(name) ?? [])
-      result = await handler(event, context);
-    return result;
+      await handler(event, context);
   };
 
   return {
@@ -322,122 +320,6 @@ describe("/task configure", () => {
     expect(harness.editor).not.toHaveBeenCalled();
     expect(goalCheckerFactory).not.toHaveBeenCalled();
   });
-});
-
-describe("stall recovery", () => {
-  const stallMs = 15 * 60 * 1000;
-
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-
-  async function beginRun(harness: ReturnType<typeof createHarness>) {
-    await harness.emit("input", {
-      source: "extension",
-      text: harness.sendUserMessage.mock.lastCall![0],
-    });
-    await harness.emit("before_agent_start", { messageType: "user" });
-    harness.isIdle.mockReturnValue(false);
-    await harness.emit("agent_start");
-  }
-
-  async function settle(
-    harness: ReturnType<typeof createHarness>,
-    aborted: boolean,
-  ) {
-    harness.isIdle.mockReturnValue(true);
-    await harness.emit("agent_settled", { aborted });
-  }
-
-  it("leaves stall recovery off by default", async () => {
-    const harness = createHarness();
-    await harness.command("--focus work");
-    await beginRun(harness);
-    expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(stallMs);
-    expect(harness.abort).not.toHaveBeenCalled();
-    expect(harness.sendUserMessage).toHaveBeenCalledExactlyOnceWith("work");
-  });
-
-  it("resets the timer on chat progress and verifies only after recovery", async () => {
-    const harness = createHarness();
-    harness.exec.mockResolvedValue({ code: 0, killed: false });
-    await harness.command('--verify "true" --detect-stall=15m work');
-    await beginRun(harness);
-    await vi.advanceTimersByTimeAsync(stallMs - 1);
-    await harness.emit("message_update", {
-      assistantMessageEvent: { type: "text_delta", delta: "working" },
-    });
-    await vi.advanceTimersByTimeAsync(stallMs - 1);
-    await harness.emit("tool_execution_update", {
-      toolName: "read",
-      partialResult: { content: [{ type: "text", text: "progress" }] },
-    });
-    await vi.advanceTimersByTimeAsync(stallMs - 1);
-    expect(harness.abort).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(harness.abort).toHaveBeenCalledOnce();
-
-    await settle(harness, true);
-    expect(harness.exec).not.toHaveBeenCalled();
-    expect(harness.sendUserMessage).toHaveBeenLastCalledWith(
-      expect.stringContaining(
-        "Stall recovery. The task made no progress for 15m",
-      ),
-    );
-    await beginRun(harness);
-    await settle(harness, false);
-    expect(harness.exec).toHaveBeenCalledOnce();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("detects a silent model run and drops queued recovery after cancellation", async () => {
-    const harness = createHarness();
-    await harness.command('--verify "true" --detect-stall=15m work');
-    await beginRun(harness);
-    await vi.advanceTimersByTimeAsync(stallMs);
-    expect(harness.abort).toHaveBeenCalledOnce();
-    await settle(harness, true);
-    const text = harness.sendUserMessage.mock.lastCall![0];
-    await harness.emit("before_agent_start", { messageType: "custom" });
-    await harness.emit("agent_start");
-    expect(vi.getTimerCount()).toBe(0);
-    await settle(harness, false);
-    expect(harness.exec).not.toHaveBeenCalled();
-
-    await harness.command("cancel");
-    expect(await harness.emit("input", { source: "extension", text })).toEqual({
-      action: "handled",
-    });
-  });
-
-  it("keeps recovering across repeated stalls", async () => {
-    const harness = createHarness();
-    await harness.command("--focus --detect-stall=15m work");
-    for (let run = 0; run < 4; run++) {
-      await beginRun(harness);
-      await vi.advanceTimersByTimeAsync(stallMs);
-      await settle(harness, true);
-    }
-    expect(harness.abort).toHaveBeenCalledTimes(4);
-    expect(harness.sendUserMessage).toHaveBeenCalledTimes(5);
-  });
-
-  it.each(["before", "during"])(
-    "pauses for user input requested %s the run",
-    async (when) => {
-      const harness = createHarness();
-      await harness.command("--focus --detect-stall=15m work");
-      if (when === "before") await harness.emit("ui_prompt_start");
-      await beginRun(harness);
-      if (when === "during") await harness.emit("ui_prompt_start");
-      await vi.advanceTimersByTimeAsync(stallMs);
-      expect(harness.abort).not.toHaveBeenCalled();
-
-      await harness.emit("ui_prompt_end");
-      await vi.advanceTimersByTimeAsync(stallMs);
-      expect(harness.abort).toHaveBeenCalledOnce();
-    },
-  );
 });
 
 describe("task loops", () => {
