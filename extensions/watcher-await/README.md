@@ -8,6 +8,8 @@ Run a long command without blocking Pi. `watcher_await` returns a job ID as soon
 
 Only the agent can launch jobs. There is no slash command. The agent can list jobs with `watcher_await({})` and cancel one with `watcher_await({"cancel":"w1"})`.
 
+In the terminal UI, collapsed completion notices show the status of each job. Use Pi's tool-output toggle (**Ctrl+O** by default) to expand or collapse the captured output.
+
 A widget below the editor appears only while jobs are active. In the terminal UI, press **Ctrl+Alt+W** to see job IDs, command previews, and the latest output. Press Escape to close, or select a job and confirm to cancel it. With `progress: true`, the widget shows elapsed time and the latest output for opted-in jobs, rotating every 15 seconds. Progress never calls the model.
 
 ## Lifecycle and limits
