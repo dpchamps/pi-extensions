@@ -1,8 +1,9 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
+  ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import taskExtension from "./index.js";
 import type { GoalChecker } from "./goal-checker.js";
 import { getKeybindings, type Component } from "@earendil-works/pi-tui";
@@ -37,7 +38,9 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
     | undefined;
   const shortcuts = new Map<string, (ctx: ExtensionContext) => unknown>();
   const sendUserMessage = vi.fn();
+  const sendMessage = vi.fn();
   const exec = vi.fn();
+  const tools = new Map<string, ToolDefinition>();
 
   const pi = {
     on: (name: string, handler: EventHandler) => {
@@ -51,7 +54,9 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
       key: string,
       { handler }: { handler: (ctx: ExtensionContext) => unknown },
     ) => shortcuts.set(key, handler),
+    registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
     sendUserMessage,
+    sendMessage,
     exec,
   } as unknown as ExtensionAPI;
 
@@ -126,11 +131,28 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
       await handler(event, context);
   };
 
+  const callTool = (name: string) =>
+    tools
+      .get(name)!
+      .execute(
+        "call",
+        {},
+        undefined,
+        undefined,
+        context as Parameters<ToolDefinition["execute"]>[4],
+      );
+
   return {
     command: (args: string) => command!.handler(args, context),
     emit,
+    callTool,
+    async completeRun() {
+      await callTool("task_evaluate");
+      await emit("agent_settled", { aborted: false });
+    },
     context,
     sendUserMessage,
+    sendMessage,
     exec,
     compact,
     notify,
@@ -152,6 +174,10 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 const choose = (value: string) => (_title: string, options: string[]) =>
@@ -247,7 +273,7 @@ describe("/task configure", () => {
       await harness.command(args);
       expect(harness.getAvailable).not.toHaveBeenCalled();
       expect(harness.sendUserMessage).toHaveBeenCalledWith("Baseline prompt");
-      await harness.emit("agent_settled", { aborted: false });
+      await harness.completeRun();
       if (kind === "oracle")
         expect(harness.exec).toHaveBeenCalledWith(
           "bash",
@@ -321,6 +347,183 @@ describe("/task configure", () => {
   });
 });
 
+describe("task wait protocol", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    vi.stubEnv("PI_TASK_WAIT_SECONDS", undefined);
+    vi.stubEnv("PI_TASK_MAX_EXTENSIONS", undefined);
+  });
+
+  const settle = (harness: ReturnType<typeof createHarness>) =>
+    harness.emit("agent_settled", { aborted: false });
+
+  async function waitingOracle() {
+    const harness = createHarness();
+    harness.exec.mockResolvedValue({ code: 0, killed: false });
+    await harness.command('--verify "true" deploy');
+    await settle(harness);
+    return harness;
+  }
+
+  it("reminds at 90s and evaluates at 135s even if the reminder never wakes a run", async () => {
+    const harness = await waitingOracle();
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(harness.sendMessage).not.toHaveBeenCalled();
+    expect(harness.exec).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(harness.sendMessage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        customType: "task-reminder",
+        content: expect.stringContaining("5 remaining this round"),
+      }),
+      { triggerTurn: true },
+    );
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(harness.exec).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(harness.exec).toHaveBeenCalledOnce();
+    expect(harness.notify).toHaveBeenLastCalledWith(
+      "Task oracle: verification passed after 1 run(s)",
+      "info",
+    );
+  });
+
+  it("disarms during work and reuses the original deadline on the next settle", async () => {
+    const harness = await waitingOracle();
+    await vi.advanceTimersByTimeAsync(80_000);
+    harness.isIdle.mockReturnValue(false);
+    await harness.emit("agent_start");
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(harness.sendMessage).not.toHaveBeenCalled();
+    harness.isIdle.mockReturnValue(true);
+    await settle(harness);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(harness.sendMessage).toHaveBeenCalledOnce();
+
+    // The reminder's own run also disarms the timer, but doesn't reset it.
+    harness.isIdle.mockReturnValue(false);
+    await harness.emit("agent_start");
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(harness.exec).not.toHaveBeenCalled();
+    harness.isIdle.mockReturnValue(true);
+    await settle(harness);
+    expect(harness.exec).toHaveBeenCalledOnce();
+    expect(harness.sendMessage).toHaveBeenCalledOnce();
+  });
+
+  it("renews one fixed window per reminder until the configured budget is spent", async () => {
+    vi.stubEnv("PI_TASK_WAIT_SECONDS", "4");
+    vi.stubEnv("PI_TASK_MAX_EXTENSIONS", "1");
+    const harness = await waitingOracle();
+    await expect(harness.callTool("task_extend")).rejects.toThrow(
+      /after a task reminder/,
+    );
+    await vi.advanceTimersByTimeAsync(4000);
+    await harness.emit("agent_start");
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(harness.callTool("task_extend")).resolves.toMatchObject({
+      content: [{ text: expect.stringContaining("6s") }],
+    });
+    await expect(harness.callTool("task_extend")).rejects.toThrow(
+      /No wait extensions/,
+    );
+    await settle(harness);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(harness.sendMessage).toHaveBeenCalledOnce();
+    expect(harness.exec).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(harness.sendMessage).toHaveBeenCalledTimes(2);
+    expect(harness.sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("No wait extensions remain"),
+      }),
+      expect.anything(),
+    );
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(harness.exec).toHaveBeenCalledOnce();
+  });
+
+  it("won't stack a renewal or accept it after the hard deadline with timers disarmed", async () => {
+    const harness = await waitingOracle();
+    await vi.advanceTimersByTimeAsync(90_000);
+    await harness.emit("agent_start");
+    await harness.callTool("task_extend");
+    await expect(harness.callTool("task_extend")).rejects.toThrow(
+      /after a task reminder/,
+    );
+    await settle(harness);
+    await vi.advanceTimersByTimeAsync(90_000);
+    await harness.emit("agent_start");
+    await vi.advanceTimersByTimeAsync(45_000);
+    await expect(harness.callTool("task_extend")).rejects.toThrow(
+      /before its deadline/,
+    );
+    await settle(harness);
+    expect(harness.exec).toHaveBeenCalledOnce();
+  });
+
+  it("ignores a stale hard timeout even after an explicit check opens a new round", async () => {
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    const harness = await waitingOracle();
+    harness.exec.mockResolvedValueOnce({ code: 1, killed: false });
+    await vi.advanceTimersByTimeAsync(90_000);
+    const hardTimeout = timer.mock.calls.find(
+      ([, delay]) => delay === 45_000,
+    )?.[0];
+    expect(hardTimeout).toBeTypeOf("function");
+    await harness.emit("agent_start");
+    await harness.callTool("task_evaluate");
+    await harness.callTool("task_evaluate");
+    expect(harness.exec).not.toHaveBeenCalled();
+    await settle(harness);
+    expect(harness.exec).toHaveBeenCalledOnce();
+    expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+    await settle(harness);
+    hardTimeout?.();
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(harness.sendMessage).toHaveBeenCalledOnce();
+    expect(harness.exec).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(45_001);
+    expect(harness.exec).toHaveBeenCalledTimes(2);
+  });
+
+  it("rechecks idle after expiry during compaction, which needn't emit agent_settled", async () => {
+    const harness = await waitingOracle();
+    harness.isIdle.mockReturnValue(false);
+    await vi.advanceTimersByTimeAsync(135_000);
+    expect(harness.exec).not.toHaveBeenCalled();
+    expect(harness.sendMessage).not.toHaveBeenCalled();
+    harness.isIdle.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(harness.exec).toHaveBeenCalledOnce();
+  });
+
+  it.each(["cancel", "session_shutdown", "session_tree"])(
+    "discards the wait on %s",
+    async (action) => {
+      const harness = await waitingOracle();
+      if (action === "cancel") await harness.command(action);
+      else await harness.emit(action);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(200_000);
+      expect(harness.sendMessage).not.toHaveBeenCalled();
+      expect(harness.exec).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps immediate settlement in one-shot modes", async () => {
+    const harness = createHarness();
+    Object.assign(harness.context, { mode: "print", hasUI: false });
+    harness.exec.mockResolvedValue({ code: 0, killed: false });
+    await harness.command('--verify "true" deploy');
+    await settle(harness);
+    expect(harness.exec).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 describe("task loops", () => {
   it("repeats the exact oracle prompt after a non-zero verifier exit", async () => {
     const harness = createHarness({ launchArgs: [] });
@@ -341,7 +544,7 @@ describe("task loops", () => {
     await harness.command('--verify "npm test" fix the tests');
     expect(harness.sendUserMessage).toHaveBeenLastCalledWith("fix the tests");
 
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.completeRun();
     expect(harness.exec).toHaveBeenCalledWith(
       "bash",
       ["-c", "npm test"],
@@ -353,7 +556,7 @@ describe("task loops", () => {
     expect(harness.sendUserMessage).toHaveBeenLastCalledWith("fix the tests");
     expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
 
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.completeRun();
     expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
     expect(harness.notify).toHaveBeenLastCalledWith(
       "Task oracle: verification passed after 2 run(s)",
@@ -374,7 +577,7 @@ describe("task loops", () => {
 
     await harness.command("--focus --limit 2 explore alternatives");
     order.length = 0;
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.completeRun();
 
     expect(order).toEqual(["compact", "send"]);
     expect(harness.sendUserMessage).toHaveBeenLastCalledWith(
@@ -386,7 +589,7 @@ describe("task loops", () => {
       expect.stringContaining("explore alternatives"),
     );
 
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.completeRun();
     expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
     expect(harness.notify).toHaveBeenLastCalledWith(
       "Task focus: reached the limit of 2 run(s)",
@@ -453,13 +656,13 @@ describe("task loops", () => {
     harness.key("\x1b");
     await viewing;
 
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.completeRun();
     expect(order).toContain("evaluate-incomplete");
     expect(harness.sendUserMessage).toHaveBeenLastCalledWith(
       expect.stringContaining("The integration test still fails."),
     );
 
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.completeRun();
     await vi.waitFor(() => expect(checker.dispose).toHaveBeenCalledOnce());
     expect(order).toContain("evaluate-complete");
     expect(harness.notify).toHaveBeenLastCalledWith(
@@ -482,6 +685,7 @@ describe("task loops", () => {
     );
 
     await harness.command('--verify "sleep 10" keep going');
+    await harness.callTool("task_evaluate");
     const settling = harness.emit("agent_settled", { aborted: false });
     const signal = harness.exec.mock.calls[0][2].signal as AbortSignal;
     await harness.emit("input", { source: "interactive" });
@@ -522,7 +726,7 @@ describe("task loops", () => {
       "Task: a task is already running. Use /task cancel to cancel it first.",
       "warning",
     );
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.completeRun();
     expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
     expect(checker.dispose).not.toHaveBeenCalled();
     await harness.command("cancel");
@@ -638,7 +842,7 @@ describe("task loops", () => {
         await vi.waitFor(() =>
           expect(harness.sendUserMessage).toHaveBeenCalledOnce(),
         );
-        await harness.emit("agent_settled", { aborted: false });
+        await harness.completeRun();
       }
       expect(block).toHaveBeenCalledOnce();
       const sent = harness.sendUserMessage.mock.calls.length;
@@ -667,7 +871,7 @@ describe("task loops", () => {
     await vi.waitFor(() =>
       expect(harness.sendUserMessage).toHaveBeenCalledOnce(),
     );
-    await harness.emit("agent_settled", { aborted: false });
+    await harness.completeRun();
     await harness.emit("input", { source: "interactive" });
     await harness.emit("agent_settled", { aborted: false });
     expect(checker.evaluate).toHaveBeenCalledOnce();
