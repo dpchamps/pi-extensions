@@ -72,6 +72,8 @@ console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", 
       ).resolves.toEqual({
         complete: false,
         feedback: "The integration test has not passed.",
+        checklist:
+          "# Checklist\n- [ ] Run the integration test\n  - Verify: npm test\n",
       });
       expect(updates).toEqual(
         expect.arrayContaining([
@@ -95,6 +97,46 @@ console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", 
           { phase: "evaluation", type: "tool", text: "$ npm test" },
         ]),
       );
+    } finally {
+      await checker.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("evaluates a restored checklist without running a planner", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "goal-checker-resume-"));
+    const fixture = join(directory, "checker.mjs");
+    const original = "# Checklist\n- [ ] Verify restored criteria\n";
+    const updated = original.replace("[ ]", "[x]");
+    await writeFile(
+      fixture,
+      `
+import { readFile, writeFile } from "node:fs/promises";
+const request = process.argv.at(-1);
+if (!request.includes("Evaluate the current workspace against the existing checklist")) process.exit(2);
+const checklist = JSON.parse(request.match(/Checklist file: ("[^\\n]+")/)[1]);
+if (await readFile(checklist, "utf8") !== ${JSON.stringify(original)}) process.exit(3);
+await writeFile(checklist, ${JSON.stringify(updated)});
+const text = '{"complete":true,"feedback":"Verified the original checklist."}';
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }));
+`,
+    );
+    const checker = await createGoalChecker({
+      cwd: directory,
+      prompt: "Verify output",
+      model: { provider: "test", id: "model" },
+      projectTrusted: false,
+      checklist: original,
+      invocation: { command: process.execPath, args: [fixture] },
+    });
+    try {
+      await expect(
+        checker.evaluate(new AbortController().signal),
+      ).resolves.toEqual({
+        complete: true,
+        feedback: "Verified the original checklist.",
+        checklist: updated,
+      });
     } finally {
       await checker.dispose();
       await rm(directory, { recursive: true, force: true });

@@ -11,6 +11,7 @@ Adds `/task` with three autonomous task loops: **oracle**, **focus**, and **goal
 /task --goal <prompt>
 /task reviewer                                       # open the live reviewer view
 /task cancel                                         # cancel the active task
+/task resume                                         # resume the last unfinished task in this workspace
 ```
 
 `/task` with no arguments opens the same setup as `/task configure`. It asks for the task type, then the reviewer model and thinking level (goal), verification command (oracle), or optional run limit (focus). Enter the baseline prompt in a multiline editor and confirm the summary to start. Nothing runs until you confirm, and the choices apply only to that task. For goal tasks, use **Same as session** or search Pi's available models by provider or model ID. The thinking-level picker shows only levels supported by the selected model. The main session's model and thinking level don't change.
@@ -29,7 +30,15 @@ Examples:
 /task --goal implement the cart feature and verify it end to end
 ```
 
-Chat messages are delivered normally and **do not cancel the task**. Use `/task cancel` to cancel the active loop, abort any in-progress verifier or goal checker, and interrupt the main agent if it is running. Interrupting an individual agent run (for example with Escape) resumes the task unless evaluation is already requested or due. Switching branches, reloading, or closing the session discards the active task and its timers. A new task cannot start until the current task ends or is cancelled.
+Chat messages are delivered normally and **do not cancel the task**. Use `/task cancel` to cancel the active loop, abort any in-progress verifier or goal checker, and interrupt the main agent if it is running. Interrupting an individual agent run (for example with Escape) resumes the task unless evaluation is already requested or due. Switching session branches, reloading, or closing the session stops the active loop and its timers. A new task cannot start until the current task ends or is cancelled.
+
+## Resuming a task
+
+Run `/task resume` after cancelling, or from a fresh session in the same working directory. It submits the last task prompt (including reviewer feedback if there was any) as a user message in the current session. It does not reopen the old chat. When the work settles, the same task loop evaluates it using the normal wait rules below.
+
+Oracle tasks keep their verifier command; focus tasks keep their run limit and completed-round count. Goal tasks keep the reviewer model, thinking level, and latest successfully saved checklist. If planning never finished, resume runs planning before sending the prompt. An interrupted check is not counted or resumed mid-run: the next evaluation checks the workspace again against the saved checklist.
+
+Pi stores one private checkpoint per working directory under `<agent-dir>/task-checkpoints/` (`~/.pi/agent/task-checkpoints/` by default). Starting a new task replaces that checkpoint. Verification success or reaching the focus limit clears it. Nothing resumes automatically.
 
 ## Waiting for background work
 
@@ -114,7 +123,7 @@ When evaluation starts, a fresh reviewer run reads that checklist and inspects t
 - never implement fixes or modify project files;
 - report complete only when every criterion is independently verified.
 
-The implementing agent does not receive or author the checklist. If the goal is incomplete, it receives the original prompt plus the evaluator's concise, evidence-based gaps. The evaluator's scratchpad is removed when the task ends.
+The implementing agent does not receive or author the checklist. If the goal is incomplete, it receives the original prompt plus the evaluator's concise, evidence-based gaps. The evaluator's temporary workspace is removed when it stops; the checklist is retained privately in the checkpoint while the task is unfinished.
 
 Goal reviewers inherit the host's resource and security restrictions and project-trust decision. The task extension imposes **no timeout** on planning or evaluation. Use `/task cancel` to stop a reviewer. Provider and individual tool limits still apply.
 
