@@ -19,6 +19,10 @@ export interface GoalDecision {
   feedback: string;
 }
 
+export interface GoalEvaluation extends GoalDecision {
+  checklist: string;
+}
+
 export type GoalCheckerPhase = "planning" | "evaluation";
 
 export interface GoalCheckerUpdate {
@@ -30,8 +34,8 @@ export interface GoalCheckerUpdate {
 }
 
 export interface GoalChecker {
-  initialize(signal: AbortSignal): Promise<void>;
-  evaluate(signal: AbortSignal): Promise<GoalDecision>;
+  initialize(signal: AbortSignal): Promise<string>;
+  evaluate(signal: AbortSignal): Promise<GoalEvaluation>;
   dispose(): Promise<void>;
 }
 
@@ -46,6 +50,8 @@ export interface GoalCheckerConfig {
   model: ReviewerModel;
   thinkingLevel?: ExtensionContext["thinkingLevel"];
   projectTrusted: boolean;
+  /** A previously initialized checklist. Seed it instead of running planning. */
+  checklist?: string;
   launchArgs?: string[];
   invocation?: Invocation;
   onUpdate?: (update: GoalCheckerUpdate) => void;
@@ -313,11 +319,27 @@ export async function createGoalChecker(
   const directory = await mkdtemp(join(tmpdir(), "pi-task-goal-"));
   const checklistPath = join(directory, "checklist.md");
   const systemPromptPath = join(directory, "checker-system.md");
-  await writeFile(systemPromptPath, CHECKER_SYSTEM_PROMPT, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  await writeFile(checklistPath, "", { encoding: "utf8", mode: 0o600 });
+  try {
+    await writeFile(systemPromptPath, CHECKER_SYSTEM_PROMPT, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await writeFile(checklistPath, config.checklist ?? "", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+
+  const readChecklist = async (phase: GoalCheckerPhase) => {
+    const checklist = await readFile(checklistPath, "utf8");
+    if (checklist.trim().length < 20)
+      throw new Error("goal checker did not create a usable checklist");
+    config.onUpdate?.({ phase, type: "checklist", text: checklist.trim() });
+    return checklist;
+  };
 
   return {
     async initialize(signal) {
@@ -341,14 +363,7 @@ export async function createGoalChecker(
         "planning",
         signal,
       );
-      const checklist = await readFile(checklistPath, "utf8");
-      if (checklist.trim().length < 20)
-        throw new Error("goal checker did not create a usable checklist");
-      config.onUpdate?.({
-        phase: "planning",
-        type: "checklist",
-        text: checklist.trim(),
-      });
+      return readChecklist("planning");
     },
 
     async evaluate(signal) {
@@ -373,13 +388,8 @@ export async function createGoalChecker(
         "evaluation",
         signal,
       );
-      const checklist = await readFile(checklistPath, "utf8");
-      config.onUpdate?.({
-        phase: "evaluation",
-        type: "checklist",
-        text: checklist.trim(),
-      });
-      return parseGoalDecision(output);
+      const decision = parseGoalDecision(output);
+      return { ...decision, checklist: await readChecklist("evaluation") };
     },
 
     async dispose() {

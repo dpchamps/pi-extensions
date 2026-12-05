@@ -5,12 +5,14 @@
  * - goal: an independent reviewer verifies a private checklist
  */
 
+import { randomUUID } from "node:crypto";
 import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { parseTaskArgs, type TaskKind } from "./arguments.js";
+import { TaskCheckpointStore, type TaskCheckpoint } from "./checkpoint.js";
 import { configureTask, modelLabel, type TaskRequest } from "./configure.js";
 import {
   createGoalChecker,
@@ -74,6 +76,7 @@ const USAGE = [
   "  /task --goal <prompt>",
   `  /task reviewer                                       # open reviewer output (${REVIEWER_KEY_HINT})`,
   "  /task cancel                                         # cancel the active task",
+  "  /task resume                                         # resume the last unfinished task in this workspace",
 ].join("\n");
 
 interface BaseTask {
@@ -83,6 +86,8 @@ interface BaseTask {
   round?: WorkRound;
   pendingPrompt?: string;
   controller: AbortController;
+  checkpoint: TaskCheckpoint;
+  store: TaskCheckpointStore;
 }
 
 interface OracleTask extends BaseTask {
@@ -98,6 +103,7 @@ interface FocusTask extends BaseTask {
 interface GoalTask extends BaseTask {
   kind: "goal";
   phase: "planning" | "working" | "checking";
+  reviewer: NonNullable<TaskRequest["reviewer"]>;
   checker?: GoalChecker;
   display?: GoalStreamDisplay;
 }
@@ -137,17 +143,28 @@ function goalContinuation(prompt: string, feedback: string): string {
   ].join("\n");
 }
 
-function makeTask(parsed: TaskRequest): ActiveTask {
+function makeTask(
+  checkpoint: TaskCheckpoint,
+  store: TaskCheckpointStore,
+): ActiveTask {
+  const { request } = checkpoint;
   const base = {
-    prompt: parsed.prompt,
-    runs: 0,
+    prompt: request.prompt,
+    runs: checkpoint.runs,
     controller: new AbortController(),
+    checkpoint,
+    store,
   };
-  if (parsed.kind === "oracle")
-    return { ...base, kind: "oracle", verify: parsed.verify! };
-  if (parsed.kind === "focus")
-    return { ...base, kind: "focus", limit: parsed.limit };
-  return { ...base, kind: "goal", phase: "planning" };
+  if (request.kind === "oracle")
+    return { ...base, kind: "oracle", verify: request.verify };
+  if (request.kind === "focus")
+    return { ...base, kind: "focus", limit: request.limit };
+  return {
+    ...base,
+    kind: "goal",
+    phase: "planning",
+    reviewer: request.reviewer,
+  };
 }
 
 function runLabel(task: ActiveTask, run: number): string {
@@ -229,6 +246,26 @@ export default function taskExtension(
     setStatus(ctx);
   };
 
+  const finish = (
+    ctx: ExtensionContext,
+    active: ActiveTask,
+    message: string,
+  ) => {
+    active.store.clear(active.checkpoint.id);
+    stop(ctx, active, message);
+  };
+
+  const saveProgress = (
+    active: ActiveTask,
+    progress: Partial<
+      Pick<TaskCheckpoint, "runs" | "lastPrompt" | "checklist">
+    >,
+  ) => {
+    const checkpoint = { ...active.checkpoint, ...progress };
+    active.store.update(checkpoint);
+    active.checkpoint = checkpoint;
+  };
+
   const setWorkingStatus = (
     ctx: ExtensionContext,
     active: ActiveTask,
@@ -293,7 +330,11 @@ export default function taskExtension(
     ctx: ExtensionContext,
     active: ActiveTask,
     prompt: string,
+    checklist = active.checkpoint.checklist,
   ) => {
+    // Only commit completed rounds. An interrupted evaluation is retried from
+    // the last prompt and checklist, never from a partially updated checklist.
+    saveProgress(active, { runs: active.runs, lastPrompt: prompt, checklist });
     active.round = undefined;
     setWorkingStatus(ctx, active, active.runs + 1);
     sendPrompt(ctx, active, prompt);
@@ -323,7 +364,7 @@ export default function taskExtension(
         return;
       }
       if (result.code === 0) {
-        stop(
+        finish(
           ctx,
           active,
           `Task oracle: verification passed after ${active.runs} run(s)`,
@@ -339,7 +380,7 @@ export default function taskExtension(
 
     if (active.kind === "focus") {
       if (active.limit !== undefined && active.runs >= active.limit) {
-        stop(
+        finish(
           ctx,
           active,
           `Task focus: reached the limit of ${active.limit} run(s)`,
@@ -361,7 +402,7 @@ export default function taskExtension(
       const decision = await active.checker.evaluate(active.controller.signal);
       if (task !== active) return;
       if (decision.complete) {
-        stop(
+        finish(
           ctx,
           active,
           `Task goal: independently verified after ${active.runs} run(s)`,
@@ -373,6 +414,7 @@ export default function taskExtension(
         ctx,
         active,
         goalContinuation(active.prompt, decision.feedback),
+        decision.checklist,
       );
     } catch (error) {
       if (task === active)
@@ -603,7 +645,11 @@ export default function taskExtension(
         "warning",
       );
       setWorkingStatus(ctx, active, active.runs + 1);
-      sendPrompt(ctx, active, active.pendingPrompt ?? active.prompt);
+      sendPrompt(
+        ctx,
+        active,
+        active.pendingPrompt ?? active.checkpoint.lastPrompt,
+      );
       return;
     }
     if (active.pendingPrompt !== undefined) {
@@ -661,67 +707,116 @@ export default function taskExtension(
     handler: (ctx) => showReviewer(ctx),
   });
 
-  const startTask = (request: TaskRequest, ctx: ExtensionContext) => {
-    const active = makeTask(request);
+  const startTask = (ctx: ExtensionContext, request?: TaskRequest) => {
+    const store = new TaskCheckpointStore(ctx.cwd);
+    const resuming = request === undefined;
+    let checkpoint: TaskCheckpoint;
+    try {
+      if (request === undefined) {
+        const saved = store.read();
+        if (!saved) {
+          notify(
+            ctx,
+            "Task: no unfinished task to resume in this workspace.",
+            "warning",
+          );
+          return;
+        }
+        checkpoint = { ...saved, id: randomUUID() };
+      } else {
+        const { kind, prompt } = request;
+        let savedRequest: TaskCheckpoint["request"];
+        if (kind === "goal") {
+          const model = request.reviewer?.model ?? ctx.model;
+          if (!model) {
+            notify(ctx, "Task goal: no active model is available", "error");
+            return;
+          }
+          savedRequest = {
+            kind,
+            prompt,
+            reviewer: {
+              model: { provider: model.provider, id: model.id },
+              thinkingLevel: request.reviewer
+                ? request.reviewer.thinkingLevel
+                : ctx.thinkingLevel,
+            },
+          };
+        } else if (kind === "oracle") {
+          savedRequest = { kind, prompt, verify: request.verify! };
+        } else {
+          savedRequest = { kind, prompt, limit: request.limit };
+        }
+        checkpoint = {
+          version: 1,
+          id: randomUUID(),
+          request: savedRequest,
+          runs: 0,
+          lastPrompt: prompt,
+        };
+      }
+      // Save even before goal planning or prompt delivery: either can be interrupted.
+      store.save(checkpoint);
+    } catch (error) {
+      notify(
+        ctx,
+        `Task: could not ${resuming ? "load or claim" : "save"} the task checkpoint — ${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+      return;
+    }
+
+    const active = makeTask(checkpoint, store);
     task = active;
+    if (resuming)
+      notify(ctx, `Task ${active.kind}: resuming. Use /task cancel to cancel.`);
 
-    if (active.kind === "oracle") {
+    if (active.kind !== "goal") {
+      if (!resuming) {
+        const detail =
+          active.kind === "oracle"
+            ? ` (verify: ${active.verify})`
+            : active.limit
+              ? ` (limit ${active.limit} runs)`
+              : "";
+        notify(
+          ctx,
+          `Task ${active.kind}: starting${detail}. Use /task cancel to cancel.`,
+        );
+      }
+      setWorkingStatus(ctx, active, active.runs + 1);
+      sendPrompt(ctx, active, checkpoint.lastPrompt);
+      return;
+    }
+
+    const { reviewer } = active;
+    if (!checkpoint.checklist)
       notify(
         ctx,
-        `Task oracle: starting (verify: ${active.verify}). Use /task cancel to cancel.`,
+        `Task goal: ${modelLabel(reviewer.model)} will create an independent verification checklist before implementation starts. Use /task cancel to cancel.`,
       );
-      setWorkingStatus(ctx, active, 1);
-      sendPrompt(ctx, active, active.prompt);
-      return;
-    }
-
-    if (active.kind === "focus") {
-      notify(
-        ctx,
-        `Task focus: starting${active.limit ? ` (limit ${active.limit} runs)` : ""}. Use /task cancel to cancel.`,
-      );
-      setWorkingStatus(ctx, active, 1);
-      sendPrompt(ctx, active, active.prompt);
-      return;
-    }
-
-    if (!ctx.model) {
-      stop(ctx, active, "Task goal: no active model is available", "error");
-      return;
-    }
-
-    const reviewer = request.reviewer ?? {
-      model: ctx.model,
-      thinkingLevel: ctx.thinkingLevel,
-    };
-    notify(
-      ctx,
-      `Task goal: ${modelLabel(reviewer.model)} will create an independent verification checklist before implementation starts. Use /task cancel to cancel.`,
-    );
-    reviewerStatus(ctx, "planning");
+    reviewerStatus(ctx, checkpoint.checklist ? "restoring" : "planning");
     active.display = createGoalStreamDisplay(ctx);
-    const planning = startReviewer(ctx, active, reviewer);
-    // Return control to the interactive input loop immediately. In
-    // non-interactive modes keep the caller alive while planning runs.
-    if (!ctx.hasUI) return planning;
-    void planning;
+    const setup = startReviewer(ctx, active);
+    // Keep interactive input available while the reviewer is being prepared.
+    if (!ctx.hasUI) return setup;
+    void setup;
   };
 
-  const startReviewer = async (
-    ctx: ExtensionContext,
-    active: GoalTask,
-    { model, thinkingLevel }: NonNullable<TaskRequest["reviewer"]>,
-  ) => {
+  const startReviewer = async (ctx: ExtensionContext, active: GoalTask) => {
+    const { model, thinkingLevel } = active.reviewer;
     try {
       const launchArgs =
         options.launchArgs ??
         inheritedArgs(launchArgv, launchCwd, model.provider, startupProvider);
+      const { checklist, lastPrompt } = active.checkpoint;
       const checker = await goalCheckerFactory({
         cwd: ctx.cwd,
         prompt: active.prompt,
         model: { provider: model.provider, id: model.id },
         thinkingLevel,
         projectTrusted: ctx.isProjectTrusted(),
+        checklist,
         launchArgs,
         onUpdate: (update) => active.display?.update(update),
       });
@@ -730,11 +825,20 @@ export default function taskExtension(
         return;
       }
       active.checker = checker;
-      await checker.initialize(active.controller.signal);
-      if (task !== active) return;
+      if (checklist === undefined) {
+        const initialized = await checker.initialize(active.controller.signal);
+        if (task !== active) return;
+        saveProgress(active, { checklist: initialized });
+      } else {
+        active.display?.update({
+          phase: "evaluation",
+          type: "checklist",
+          text: checklist.trim(),
+        });
+      }
       active.phase = "working";
-      setWorkingStatus(ctx, active, 1);
-      sendPrompt(ctx, active, active.prompt);
+      setWorkingStatus(ctx, active, active.runs + 1);
+      sendPrompt(ctx, active, lastPrompt);
     } catch (error) {
       if (task === active)
         stop(
@@ -760,6 +864,10 @@ export default function taskExtension(
           value: "cancel",
           description: "Cancel the active task and its reviewer or verifier",
         },
+        {
+          value: "resume",
+          description: "Resume the last unfinished task in this workspace",
+        },
         { value: "--help", description: "Show task usage and flags" },
       ]
         .filter(({ value }) => value.startsWith(prefix))
@@ -773,7 +881,11 @@ export default function taskExtension(
           return;
         }
         const active = task;
-        stop(ctx, active, `Task ${active.kind}: cancelled`);
+        stop(
+          ctx,
+          active,
+          `Task ${active.kind}: cancelled. Use /task resume to continue.`,
+        );
         if (!ctx.isIdle()) ctx.abort();
         return;
       }
@@ -793,6 +905,7 @@ export default function taskExtension(
         notify(ctx, "Task: configuration is already open.", "warning");
         return;
       }
+      if (command === "resume") return startTask(ctx);
       if (!command || command === "configure") {
         if (!ctx.hasUI) return;
         const wizard = (configuration = {});
@@ -803,7 +916,7 @@ export default function taskExtension(
         } finally {
           if (configuration === wizard) configuration = undefined;
         }
-        if (request) await startTask(request, ctx);
+        if (request) await startTask(ctx, request);
         return;
       }
 
@@ -812,7 +925,7 @@ export default function taskExtension(
         notify(ctx, `Task: ${parsed.error}\n\n${USAGE}`, "warning");
         return;
       }
-      await startTask(parsed.value, ctx);
+      await startTask(ctx, parsed.value);
     },
   });
 }
