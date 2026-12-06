@@ -3,8 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Invocation } from "../background-command/launch.js";
-import { hostInvocation } from "../background-command/launch.js";
+import { hostInvocation, type Invocation } from "../../lib/pi-launch.js";
 
 const STDERR_LIMIT = 16 * 1024;
 

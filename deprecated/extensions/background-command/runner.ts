@@ -12,7 +12,7 @@ import {
   type RpcSessionState,
   type SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
-import { hostInvocation, type Invocation } from "./launch.js";
+import { hostInvocation, type Invocation } from "../../../lib/pi-launch.js";
 
 export interface RpcEvent {
   type: string;

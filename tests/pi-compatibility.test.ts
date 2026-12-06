@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createAgentSession,
@@ -19,11 +19,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const activeExtensions = [
   "autocompact",
-  "background-command",
   "clear-command",
   "file-command",
   "listen",
-  "pipeline-command",
   "runinfra",
   "scratchpad",
   "session-memory",
@@ -59,18 +57,20 @@ function loaderOptions() {
 }
 
 describe("Pi compatibility", () => {
-  it("loads every active extension through Pi's real extension loader", async () => {
+  it("loads exactly the active extensions from the package manifest", async () => {
     const loader = new DefaultResourceLoader({
       ...loaderOptions(),
-      additionalExtensionPaths: activeExtensions.map((name) =>
-        join(root, "extensions", name, "index.ts"),
-      ),
+      additionalExtensionPaths: [root],
     });
     await loader.reload();
 
     const result = loader.getExtensions();
     expect(result.errors).toEqual([]);
-    expect(result.extensions).toHaveLength(activeExtensions.length);
+    const extensionsDir = join(root, "extensions");
+    const loaded = result.extensions.map(
+      (extension) => relative(extensionsDir, extension.path).split(sep)[0],
+    );
+    expect(loaded.sort()).toEqual(activeExtensions);
   });
 
   it("fires before_agent_start per run and does not duplicate unchanged prompt sections", async () => {

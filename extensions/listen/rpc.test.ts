@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RpcChild } from "../background-command/runner.js";
+import { RpcChild } from "../../deprecated/extensions/background-command/runner.js";
 import { exchange } from "./test-helpers.js";
 
 const extension = join(dirname(fileURLToPath(import.meta.url)), "index.ts");

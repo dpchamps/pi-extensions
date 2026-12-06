@@ -1,5 +1,7 @@
 # background-command
 
+> **Deprecated (2026-12):** This extension is archived for reference and is not loaded by the Pi package. Resume any live background tasks before updating.
+
 `/background` **aborts and replays a live user request** in a supervised Pi RPC child. It does **not** move a running provider stream, shell command, tool execution, queue, or extension's in-memory state.
 
 Requires Pi 1.3+ and an interactive or RPC UI. Every replay requires confirmation: completed side effects can repeat, and foreground/background processes **share the same workspace**. Use separate worktrees when concurrent edits need isolation.
@@ -66,8 +68,8 @@ Tasks are shown in session-lineage order. Resumed tasks leave the actionable reg
 ## Tests
 
 ```sh
-npx vitest run extensions/background-command
-npx tsc --noEmit -p extensions/background-command/tsconfig.json
+npx vitest run deprecated/extensions/background-command
+npx tsc --noEmit -p deprecated/extensions/background-command/tsconfig.json
 ```
 
 Tests cover completions, provenance, persistent branch snapshots, lineage, global supervision, real Pi session replacement/reload, image replay, failures/cancellation, RPC framing, startup/readiness, dialogs, and forced termination. Real CLI integration tests use an isolated local faux provider; they make no live model requests.
@@ -78,6 +80,6 @@ Tests cover completions, provenance, persistent branch snapshots, lineage, globa
 - `supervisor.ts`: process-lifetime registry, mutation guard, subscribers, shutdown.
 - `store.ts`: task status, IDs, and historical lineage.
 - `prompt.ts`: live input provenance and active-branch matching.
-- `launch.ts`: host executable and CLI configuration inheritance.
+- [`lib/pi-launch.ts`](../../../lib/pi-launch.ts): shared host executable and CLI configuration inheritance.
 - `runner.ts`: branch snapshots and supervised RPC transport. Pi exports `RpcClient`, but this transport additionally needs raw UI cancellation, bounded diagnostics, a readiness handshake, launch snapshots, and confirmed forced termination.
 - `*.test.ts`: unit, real runtime, subprocess, and real CLI regression tests.

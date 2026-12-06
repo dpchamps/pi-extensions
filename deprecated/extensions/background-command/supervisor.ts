@@ -1,5 +1,5 @@
 import { BackgroundStore, type BackgroundTask } from "./store.js";
-import { inheritedArgs } from "./launch.js";
+import { inheritedArgs } from "../../../lib/pi-launch.js";
 import type { RpcChildOptions } from "./runner.js";
 
 export interface BackgroundNotice {

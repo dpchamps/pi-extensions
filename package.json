@@ -15,15 +15,12 @@
   },
   "workspaces": [
     "extensions/*",
-    "skills/*"
+    "skills/*",
+    "deprecated/extensions/*"
   ],
   "pi": {
     "extensions": [
-      "./extensions",
-      "!extensions/autorouter",
-      "!extensions/autorouter/**",
-      "!extensions/thinking-tool",
-      "!extensions/thinking-tool/**"
+      "./extensions"
     ],
     "skills": [
       "./skills"
