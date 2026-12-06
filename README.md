@@ -26,6 +26,7 @@ The compatibility tests load every active extension through Pi. Scratchpad tests
 | [pi-listen](./skills/pi-listen/) | Skill | Send handoffs from any harness, wait for replies, and recover after timeouts; copied into each listener directory |
 | [pipeline-command](./extensions/pipeline-command/) | Extension (command) | `/pipeline` — execute JSON-defined pipelines of agent steps with optional model/system-prompt/script/worktree overrides |
 | [scratchpad](./extensions/scratchpad/) | Extension | Session-scoped temporary files; restores guidance only when missing from outgoing context |
+| [session-memory](./extensions/session-memory/) | Extension (tools) | Opt-in checkout-scoped search and recall over Pi's existing session logs; inspired by [Hatchery's memory article](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) and its [benchmarks](https://github.com/clavia-labs/agent-memory-benchmarks) |
 | [shell-command](./extensions/shell-command/) | Extension (command) | `/shell` — fresh interactive shell; exit silently back to Pi |
 | [task](./extensions/task/) | Extension (command) | `/task` — oracle, focus, and independently reviewed goal loops with interactive setup and an on-demand reviewer view |
 | [watcher-await](./extensions/watcher-await/) | Extension (tool) | Agent-launched background shell jobs with completion notices and a keyboard job picker |

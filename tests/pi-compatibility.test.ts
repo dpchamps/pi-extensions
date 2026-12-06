@@ -26,6 +26,7 @@ const activeExtensions = [
   "pipeline-command",
   "runinfra",
   "scratchpad",
+  "session-memory",
   "shell-command",
   "task",
   "watcher-await",
