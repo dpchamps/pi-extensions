@@ -1,5 +1,7 @@
 # pipeline-command
 
+> **Deprecated (2026-12):** This extension is archived for reference and is not loaded by the Pi package.
+
 Adds `/pipeline` — execute a JSON-defined graph of agent steps with optional model, system-prompt, pre/post-script, and worktree overrides per node.
 
 ## Usage

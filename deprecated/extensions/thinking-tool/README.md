@@ -1,6 +1,6 @@
 # thinking-tool
 
-> **Deprecated (2026-09):** thinking-tool was an early experiment and largely a failure. It is no longer loaded by pi — the repo root `package.json` excludes it via the `pi.extensions` patterns. The code here is kept for reference only.
+> **Deprecated (2026-09):** This extension is archived for reference and is not loaded by the Pi package.
 
 Calls the VibeThinker-3B reasoning model for complex reasoning tasks.
 
@@ -11,6 +11,8 @@ This extension registers a `think` tool that can be called by the pi agent to ge
 - Competitive programming
 - STEM problems
 - Complex step-by-step analysis
+
+VibeThinker-3B is a 3B-parameter model optimized for verifiable reasoning tasks. Its [model card](https://huggingface.co/WeiboAI/VibeThinker-3B) describes the model and benchmarks. The idea was to call it only when reasoning was needed, then let a general-purpose model synthesize the result and handle the conversation.
 
 ## Usage
 
@@ -95,16 +97,4 @@ x = 7
 
 The agent can then present this to the user with full reasoning.
 
-## Installation
-
-Add to your pi configuration or install via the package manager:
-
-```bash
-pi install git:github.com/dpchamps/dpchamps-pi-harness
-```
-
-Or symlink the extension directory:
-
-```bash
-ln -s /path/to/dpchamps-pi-harness/extensions/thinking-tool ~/.pi/extensions/
-```
+For historical setup details, see [Configuration](./CONFIGURATION.md). This extension used a legacy Pi API.

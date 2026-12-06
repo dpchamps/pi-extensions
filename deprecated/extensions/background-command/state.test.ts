@@ -8,7 +8,7 @@ import {
   type SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { inheritedArgs, hostInvocation } from "./launch.js";
+import { inheritedArgs, hostInvocation } from "../../../lib/pi-launch.js";
 import { PromptTracker } from "./prompt.js";
 import { forkReplaySession, promptContent } from "./runner.js";
 import { BackgroundStore, type BackgroundTask } from "./store.js";

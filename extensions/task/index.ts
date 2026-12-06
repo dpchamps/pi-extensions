@@ -22,7 +22,7 @@ import {
   REVIEWER_SHORTCUT,
   type GoalStreamDisplay,
 } from "./goal-output.js";
-import { inheritedArgs } from "../background-command/launch.js";
+import { inheritedArgs } from "../../lib/pi-launch.js";
 
 const VERIFY_TIMEOUT_MS = 10 * 60 * 1000;
 const FOCUS_COMPACT_PERCENT = 60;
