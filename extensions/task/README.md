@@ -42,10 +42,12 @@ Pi stores one private checkpoint per working directory under `<agent-dir>/task-c
 
 ## Waiting for background work
 
-In TUI and RPC sessions, an agent can end its run while waiting for a `watcher_await` job, an async subagent, or any other work that can wake Pi later. `/task` does not track those jobs. Instead, it gives each work round a bounded wait:
+In TUI and RPC sessions, `/task` automatically waits for `watcher_await` jobs in the current session. It neither arms the wait timer nor evaluates while jobs or their completion notices are pending, even if evaluation was already requested or due. Watcher notices wake the agent; when that run settles, Task resumes its normal wait rules without renewing an existing deadline.
 
-- **Ready:** The agent calls `task_evaluate()` to request evaluation as soon as Pi settles. This does not declare success.
-- **Waiting:** On the first settle without a request, the timer starts. By default, `/task` wakes the agent with one reminder after **90 seconds**. If it's still waiting, the agent can call `task_extend()` once per reminder, before the deadline. The tool takes no arguments and starts a fresh fixed window from the time of the call.
+For async subagents and other background work, Task can't see what is pending, so it gives each work round a bounded wait:
+
+- **Ready:** The agent calls `task_evaluate()` to request evaluation once Pi settles with no pending watcher work. This does not declare success.
+- **Waiting:** On the first settle with neither an evaluation request nor pending watcher work, the timer starts. By default, `/task` wakes the agent with one reminder after **90 seconds**. If it's still waiting, the agent can call `task_extend()` once per reminder, before the deadline. The tool takes no arguments and starts a fresh fixed window from the time of the call.
 - **Due:** At **1.5×** the window length (**135 seconds** by default), evaluation starts without needing a reply. When work resumes, `/task` disarms the timer without changing the deadline or renewal count. At the next settle it re-arms for the remaining time, or starts evaluation if already due. A reminder, background completion, or chat wake-up does not by itself renew the window.
 
 | Environment variable     | Default | Meaning                                                                                            |
@@ -58,6 +60,8 @@ Invalid values fall back to the defaults. Evaluation starts at most once per rou
 ```mermaid
 stateDiagram-v2
     [*] --> Working
+    Working --> Watching: settles with pending watcher work
+    Watching --> Working: watcher notice or another wake-up
     Working --> Waiting: settles without an evaluation request
     Waiting --> Working: reminder or another wake-up
     Working --> Working: task_extend renews the wait
