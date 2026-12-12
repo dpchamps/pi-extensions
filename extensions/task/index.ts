@@ -430,6 +430,23 @@ export default function taskExtension(
   const ownsRound = (active: ActiveTask, round: WorkRound) =>
     task === active && active.round === round && round.evaluation !== "started";
 
+  const waitForWatchers = (ctx: ExtensionContext, active: ActiveTask) => {
+    if (!canWait(ctx)) return false;
+    let pending = false;
+    // The watcher replies synchronously if it is loaded in this session.
+    pi.events.emit("watcher-await:has-pending-work", (reply: boolean) => {
+      pending ||= reply;
+    });
+    if (!pending) return false;
+    // Watcher notices wake Pi. Let that run settle before checking again; do
+    // not start a window or renew any already-established deadline here.
+    disarm(active.round);
+    const phase = "waiting for watcher jobs";
+    if (active.kind === "goal") reviewerStatus(ctx, phase);
+    else setStatus(ctx, `↻ task ${active.kind} ${phase}`);
+    return true;
+  };
+
   const requestEvaluation = (round: WorkRound) => {
     round.evaluation = "requested";
     disarm(round);
@@ -504,6 +521,7 @@ export default function taskExtension(
     active: ActiveTask,
     round: WorkRound,
   ) {
+    if (waitForWatchers(ctx, active)) return;
     const window = round.window;
     const now = performance.now();
     if (round.evaluation === "requested" || (window && now >= window.dueAt))
@@ -548,7 +566,7 @@ export default function taskExtension(
     label: "Evaluate task",
     exposure: "model-only",
     description:
-      "Request evaluation of the active /task when this run settles. This does not declare the task complete.",
+      "Request evaluation of the active /task at idle, after any pending watcher jobs and their results have been handled. This does not declare the task complete.",
     parameters: NO_PARAMETERS,
     async execute() {
       const round = task?.round;
@@ -559,7 +577,7 @@ export default function taskExtension(
         content: [
           {
             type: "text",
-            text: "Evaluation requested for when this run settles.",
+            text: "Evaluation requested for when Pi settles without pending watcher work.",
           },
         ],
         details: undefined,
@@ -609,7 +627,7 @@ export default function taskExtension(
       tools.push(EVALUATE_TOOL);
       if (round.extensions < maxExtensions) tools.push(EXTEND_TOOL);
       event.systemPromptOptions.sections.task =
-        "An active /task has an independent outcome check. Call task_evaluate when your work is ready for that check. If background work is still pending, end your run without calling task_evaluate so completion can wake you. If a task reminder arrives and you're still waiting, use task_extend if available.";
+        "An active /task has an independent outcome check. Call task_evaluate when your work is ready for that check. If background work is still pending, end your run without calling task_evaluate so completion can wake you. Task automatically waits for watcher_await jobs and their results. If a task reminder arrives and you're still waiting on other background work, use task_extend if available.";
     }
     event.systemPromptOptions.selectedTools = tools;
   });
@@ -621,7 +639,7 @@ export default function taskExtension(
     // Keep the timestamps (and extension budget) across all wake-ups, including
     // the reminder's own run. agent_settled checks them before rearming.
     disarm(round);
-    if (round.window) setWorkingStatus(ctx, active, active.runs + 1);
+    setWorkingStatus(ctx, active, active.runs + 1);
   });
 
   pi.on("agent_settled", (event, ctx) => {
@@ -629,7 +647,7 @@ export default function taskExtension(
     if (!active || (active.kind === "goal" && active.phase === "planning"))
       return;
     const round = active.round;
-    if (round?.evaluation === "started") return;
+    if (round?.evaluation === "started" || waitForWatchers(ctx, active)) return;
     if (
       round &&
       (round.evaluation === "requested" ||

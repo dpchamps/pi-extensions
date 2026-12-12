@@ -48,8 +48,15 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
   const sendMessage = vi.fn();
   const exec = vi.fn();
   const tools = new Map<string, ToolDefinition>();
+  const pendingWatcherWork = vi.fn(() => false);
 
   const pi = {
+    events: {
+      emit: (name: string, reply: (pending: boolean) => void) => {
+        if (name === "watcher-await:has-pending-work" && pendingWatcherWork())
+          reply(true);
+      },
+    },
     on: (name: string, handler: EventHandler) => {
       handlers.set(name, [...(handlers.get(name) ?? []), handler]);
       return () => {};
@@ -153,6 +160,7 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
     command: (args: string) => command!.handler(args, context),
     emit,
     callTool,
+    pendingWatcherWork,
     async completeRun() {
       await callTool("task_evaluate");
       await emit("agent_settled", { aborted: false });
@@ -397,6 +405,64 @@ describe("task wait protocol", () => {
       "Task oracle: verification passed after 1 run(s)",
       "info",
     );
+  });
+
+  it("starts the bounded wait only after watcher work and its wake settle", async () => {
+    const harness = createHarness();
+    harness.exec.mockResolvedValue({ code: 0, killed: false });
+    harness.pendingWatcherWork.mockReturnValue(true);
+    await harness.command('--verify "true" deploy');
+    await settle(harness);
+    expect(harness.setStatus).toHaveBeenLastCalledWith(
+      "task",
+      "↻ task oracle waiting for watcher jobs",
+    );
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect(harness.sendMessage).not.toHaveBeenCalled();
+    expect(harness.exec).not.toHaveBeenCalled();
+
+    await harness.emit("agent_start");
+    harness.pendingWatcherWork.mockReturnValue(false);
+    await settle(harness);
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(harness.sendMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(harness.sendMessage).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(harness.exec).toHaveBeenCalledOnce();
+  });
+
+  it.each(["requested", "due"])(
+    "defers %s evaluation while watchers are pending",
+    async (reason) => {
+      const harness = await waitingOracle();
+      await harness.emit("agent_start");
+      if (reason === "requested") await harness.callTool("task_evaluate");
+      else await vi.advanceTimersByTimeAsync(135_000);
+      harness.pendingWatcherWork.mockReturnValue(true);
+      await settle(harness);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(harness.exec).not.toHaveBeenCalled();
+
+      harness.pendingWatcherWork.mockReturnValue(false);
+      await settle(harness);
+      expect(harness.exec).toHaveBeenCalledOnce();
+      expect(harness.sendMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not wake or evaluate from a timer when watcher work is pending", async () => {
+    const harness = await waitingOracle();
+    harness.pendingWatcherWork.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(135_000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(harness.sendMessage).not.toHaveBeenCalled();
+    expect(harness.exec).not.toHaveBeenCalled();
+
+    harness.pendingWatcherWork.mockReturnValue(false);
+    await settle(harness);
+    expect(harness.exec).toHaveBeenCalledOnce();
   });
 
   it("disarms during work and reuses the original deadline on the next settle", async () => {

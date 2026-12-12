@@ -29,6 +29,7 @@ let cwd: string;
 let runtime: AgentSessionRuntime | undefined;
 const errors: unknown[] = [];
 const setWidget = vi.fn<ExtensionUIContext["setWidget"]>();
+const setStatus = vi.fn<ExtensionUIContext["setStatus"]>();
 const select = vi.fn<ExtensionUIContext["select"]>();
 const confirm = vi.fn<ExtensionUIContext["confirm"]>();
 const notify = vi.fn<ExtensionUIContext["notify"]>();
@@ -38,7 +39,7 @@ const ui = new Proxy(
     select,
     confirm,
     notify,
-    setStatus: () => {},
+    setStatus,
     theme: { fg: (_color: string, text: string) => text },
   },
   {
@@ -48,12 +49,14 @@ const ui = new Proxy(
 
 beforeEach(async () => {
   cwd = await mkdtemp(join(tmpdir(), "watcher-session-"));
+  vi.stubEnv("PI_CODING_AGENT_DIR", join(cwd, "agent"));
   errors.length = 0;
   vi.resetAllMocks();
 });
 afterEach(async () => {
   await runtime?.dispose();
   runtime = undefined;
+  vi.unstubAllEnvs();
   await rm(cwd, { recursive: true, force: true });
   expect(errors).toEqual([]);
 });
@@ -179,8 +182,13 @@ describe.skipIf(process.platform === "win32")("watcher-await with Pi", () => {
     await session.prompt(
       '/task --verify "echo checked >> evaluated; test -f release" deploy',
     );
-    await vi.waitFor(() => expect(faux.state.callCount).toBe(3));
-    await session.waitForIdle();
+    await vi.waitFor(() =>
+      expect(setStatus).toHaveBeenLastCalledWith(
+        "task",
+        "↻ task oracle waiting for watcher jobs",
+      ),
+    );
+    expect(faux.state.callCount).toBe(3);
     expect(session.getActiveToolNames()).toEqual(
       expect.arrayContaining(["task_evaluate", "task_extend"]),
     );
@@ -201,6 +209,56 @@ describe.skipIf(process.platform === "win32")("watcher-await with Pi", () => {
     await session.prompt("Ordinary chat after /task.");
     expect(session.getActiveToolNames()).not.toContain("task_evaluate");
     expect(session.getActiveToolNames()).not.toContain("task_extend");
+  });
+
+  it("defers a requested evaluation until a watcher wake queued during settlement is handled", async () => {
+    let firstSettle = true;
+    const { session, faux, notices } = await harness("rpc", (pi) => {
+      // Let the job finish and watcher-await send its notice before the task
+      // handler runs. Pi defers delivery until the settled handlers return.
+      pi.on("agent_settled", async () => {
+        if (!firstSettle) return;
+        firstSettle = false;
+        await writeFile(join(cwd, "release"), "");
+        await vi.waitFor(() =>
+          expect(sendCustomMessage).toHaveBeenCalledWith(
+            expect.objectContaining({ customType: "watcher-await" }),
+            { triggerTurn: true },
+          ),
+        );
+        expect(notices()).toHaveLength(0);
+      });
+      task(pi);
+    });
+    const sendCustomMessage = vi.spyOn(session, "sendCustomMessage");
+    faux.setResponses([
+      fauxAssistantMessage(
+        fauxToolCall("watcher_await", {
+          command: "while [ ! -e release ]; do sleep 0.02; done",
+          timeout_seconds: 10,
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(fauxToolCall("task_evaluate", {}), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("I requested verification."),
+      fauxAssistantMessage(fauxToolCall("bash", { command: "touch handled" }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("I've handled the watcher result."),
+    ]);
+    await session.prompt(
+      '/task --verify "echo checked >> evaluated; test -f handled" deploy',
+    );
+    await vi.waitFor(() =>
+      expect(notify).toHaveBeenCalledWith(
+        "Task oracle: verification passed after 1 run(s)",
+        "info",
+      ),
+    );
+    expect(notices()).toHaveLength(1);
+    expect(await readFile(join(cwd, "evaluated"), "utf8")).toBe("checked\n");
   });
 
   it("returns before completion, leaves Pi available, and wakes exactly once with the result", async () => {

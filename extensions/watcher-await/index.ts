@@ -83,6 +83,7 @@ export default function watcherAwait(pi: ExtensionAPI): void {
   let nextId = 0;
   const jobs = new Map<string, WatchedJob>();
   const notices: ReturnType<typeof completion>[] = [];
+  let noticesInFlight = 0;
   let wake: NodeJS.Timeout | undefined;
   let progressTimer: NodeJS.Timeout | undefined;
   let progressIndex = 0;
@@ -107,6 +108,9 @@ export default function watcherAwait(pi: ExtensionAPI): void {
           return;
         }
         const batch = notices.splice(0);
+        // Pi can defer a wake until after settlement. The batch is still
+        // pending until its custom message reaches the conversation.
+        noticesInFlight++;
         pi.sendMessage(
           {
             customType: EXTENSION_ID,
@@ -165,6 +169,7 @@ export default function watcherAwait(pi: ExtensionAPI): void {
     clearTimeout(wake);
     wake = undefined;
     notices.length = 0;
+    noticesInFlight = 0;
     picker?.abort();
     const stopping = [...jobs.values()];
     for (const job of stopping) {
@@ -219,6 +224,20 @@ export default function watcherAwait(pi: ExtensionAPI): void {
     clearTimeout(wake);
     wake = undefined;
     schedule();
+  });
+  pi.on("message_end", ({ message }) => {
+    if (
+      message.role === "custom" &&
+      message.customType === EXTENSION_ID &&
+      noticesInFlight > 0
+    )
+      noticesInFlight--;
+  });
+  pi.events.on("watcher-await:has-pending-work", (reply) => {
+    if (typeof reply === "function")
+      reply(
+        noticesInFlight > 0 || notices.length > 0 || visibleJobs().length > 0,
+      );
   });
   pi.on("session_tree", () => stopAll());
   pi.on("session_shutdown", async (_event, ctx) => {
