@@ -5,11 +5,14 @@
  * - goal: an independent reviewer verifies a private checklist
  */
 
+import { randomUUID } from "node:crypto";
 import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { parseTaskArgs, type TaskKind } from "./arguments.js";
+import { TaskCheckpointStore, type TaskCheckpoint } from "./checkpoint.js";
 import { configureTask, modelLabel, type TaskRequest } from "./configure.js";
 import {
   createGoalChecker,
@@ -27,6 +30,43 @@ import { inheritedArgs } from "../../lib/pi-launch.js";
 const VERIFY_TIMEOUT_MS = 10 * 60 * 1000;
 const FOCUS_COMPACT_PERCENT = 60;
 const MAX_FEEDBACK_LENGTH = 8000;
+const IDLE_RECHECK_MS = 1000;
+const EVALUATE_TOOL = "task_evaluate";
+const EXTEND_TOOL = "task_extend";
+const REMINDER_TYPE = "task-reminder";
+const NO_PARAMETERS = Type.Object({}, { additionalProperties: false });
+
+function envInteger(name: string, fallback: number, min: number, max: number) {
+  const raw = process.env[name]?.trim();
+  const value = Number(raw);
+  return raw && /^\d+$/.test(raw) && value >= min && value <= max
+    ? value
+    : fallback;
+}
+
+interface WaitWindow {
+  remindAt: number;
+  dueAt: number;
+  reminded: boolean;
+}
+
+interface WorkRound {
+  evaluation: "open" | "requested" | "started";
+  extensions: number;
+  window?: WaitWindow;
+  timer?: NodeJS.Timeout;
+}
+
+function disarm(round?: WorkRound) {
+  if (!round) return;
+  clearTimeout(round.timer);
+  round.timer = undefined;
+}
+
+function canWait(ctx: ExtensionContext) {
+  // One-shot print/JSON modes don't keep a live session around after idle.
+  return ctx.mode === "tui" || ctx.mode === "rpc";
+}
 
 const USAGE = [
   "Task usage:",
@@ -36,15 +76,18 @@ const USAGE = [
   "  /task --goal <prompt>",
   `  /task reviewer                                       # open reviewer output (${REVIEWER_KEY_HINT})`,
   "  /task cancel                                         # cancel the active task",
+  "  /task resume                                         # resume the last unfinished task in this workspace",
 ].join("\n");
 
 interface BaseTask {
   kind: TaskKind;
   prompt: string;
   runs: number;
-  settling: boolean;
+  round?: WorkRound;
   pendingPrompt?: string;
   controller: AbortController;
+  checkpoint: TaskCheckpoint;
+  store: TaskCheckpointStore;
 }
 
 interface OracleTask extends BaseTask {
@@ -60,6 +103,7 @@ interface FocusTask extends BaseTask {
 interface GoalTask extends BaseTask {
   kind: "goal";
   phase: "planning" | "working" | "checking";
+  reviewer: NonNullable<TaskRequest["reviewer"]>;
   checker?: GoalChecker;
   display?: GoalStreamDisplay;
 }
@@ -99,18 +143,28 @@ function goalContinuation(prompt: string, feedback: string): string {
   ].join("\n");
 }
 
-function makeTask(parsed: TaskRequest): ActiveTask {
+function makeTask(
+  checkpoint: TaskCheckpoint,
+  store: TaskCheckpointStore,
+): ActiveTask {
+  const { request } = checkpoint;
   const base = {
-    prompt: parsed.prompt,
-    runs: 0,
-    settling: false,
+    prompt: request.prompt,
+    runs: checkpoint.runs,
     controller: new AbortController(),
+    checkpoint,
+    store,
   };
-  if (parsed.kind === "oracle")
-    return { ...base, kind: "oracle", verify: parsed.verify! };
-  if (parsed.kind === "focus")
-    return { ...base, kind: "focus", limit: parsed.limit };
-  return { ...base, kind: "goal", phase: "planning" };
+  if (request.kind === "oracle")
+    return { ...base, kind: "oracle", verify: request.verify };
+  if (request.kind === "focus")
+    return { ...base, kind: "focus", limit: request.limit };
+  return {
+    ...base,
+    kind: "goal",
+    phase: "planning",
+    reviewer: request.reviewer,
+  };
 }
 
 function runLabel(task: ActiveTask, run: number): string {
@@ -129,6 +183,21 @@ export default function taskExtension(
   const launchCwd = process.cwd();
   const launchArgv = process.argv.slice(2);
   const goalCheckerFactory = options.goalCheckerFactory ?? createGoalChecker;
+  // Node clamps oversized timeouts to 1 ms; validate against the hard deadline.
+  const waitMs =
+    envInteger("PI_TASK_WAIT_SECONDS", 90, 1, Math.floor(0x7fffffff / 1500)) *
+    1000;
+  const maxExtensions = envInteger(
+    "PI_TASK_MAX_EXTENSIONS",
+    5,
+    0,
+    Number.MAX_SAFE_INTEGER,
+  );
+  const newWindow = (now = performance.now()): WaitWindow => ({
+    remindAt: now + waitMs,
+    dueAt: now + 1.5 * waitMs,
+    reminded: false,
+  });
   let startupProvider: string | undefined;
   let task: ActiveTask | null = null;
   let configuration: object | undefined;
@@ -156,6 +225,7 @@ export default function taskExtension(
     );
 
   const dispose = (active: ActiveTask) => {
+    disarm(active.round);
     active.controller.abort();
     if (active.kind === "goal") {
       active.display?.clear();
@@ -174,6 +244,26 @@ export default function taskExtension(
     dispose(active);
     notify(ctx, message, type);
     setStatus(ctx);
+  };
+
+  const finish = (
+    ctx: ExtensionContext,
+    active: ActiveTask,
+    message: string,
+  ) => {
+    active.store.clear(active.checkpoint.id);
+    stop(ctx, active, message);
+  };
+
+  const saveProgress = (
+    active: ActiveTask,
+    progress: Partial<
+      Pick<TaskCheckpoint, "runs" | "lastPrompt" | "checklist">
+    >,
+  ) => {
+    const checkpoint = { ...active.checkpoint, ...progress };
+    active.store.update(checkpoint);
+    active.checkpoint = checkpoint;
   };
 
   const setWorkingStatus = (
@@ -232,27 +322,25 @@ export default function taskExtension(
       return;
     }
     active.pendingPrompt = undefined;
+    active.round ??= { evaluation: "open", extensions: 0 };
     pi.sendUserMessage(prompt);
   };
 
-  const settleTask = async (
+  const continueTask = (
     ctx: ExtensionContext,
     active: ActiveTask,
-    aborted: boolean,
+    prompt: string,
+    checklist = active.checkpoint.checklist,
   ) => {
-    if (aborted) {
-      // Interrupting one agent run is not task cancellation. Only /task cancel
-      // clears the loop; an interrupted run resumes without verifying partial work.
-      notify(
-        ctx,
-        `Task ${active.kind}: agent run interrupted; resuming. Use /task cancel to cancel the task.`,
-        "warning",
-      );
-      setWorkingStatus(ctx, active, active.runs + 1);
-      sendPrompt(ctx, active, active.pendingPrompt ?? active.prompt);
-      return;
-    }
+    // Only commit completed rounds. An interrupted evaluation is retried from
+    // the last prompt and checklist, never from a partially updated checklist.
+    saveProgress(active, { runs: active.runs, lastPrompt: prompt, checklist });
+    active.round = undefined;
+    setWorkingStatus(ctx, active, active.runs + 1);
+    sendPrompt(ctx, active, prompt);
+  };
 
+  const evaluateTask = async (ctx: ExtensionContext, active: ActiveTask) => {
     active.runs += 1;
 
     if (active.kind === "oracle") {
@@ -276,7 +364,7 @@ export default function taskExtension(
         return;
       }
       if (result.code === 0) {
-        stop(
+        finish(
           ctx,
           active,
           `Task oracle: verification passed after ${active.runs} run(s)`,
@@ -284,16 +372,15 @@ export default function taskExtension(
         return;
       }
 
-      setWorkingStatus(ctx, active, active.runs + 1);
       // The oracle's output is deliberately not fed to the implementing agent.
       // Repeating the original task keeps the loop focused on the user's goal.
-      sendPrompt(ctx, active, active.prompt);
+      continueTask(ctx, active, active.prompt);
       return;
     }
 
     if (active.kind === "focus") {
       if (active.limit !== undefined && active.runs >= active.limit) {
-        stop(
+        finish(
           ctx,
           active,
           `Task focus: reached the limit of ${active.limit} run(s)`,
@@ -301,8 +388,7 @@ export default function taskExtension(
         return;
       }
       if (!(await compactFocus(ctx, active)) || task !== active) return;
-      setWorkingStatus(ctx, active, active.runs + 1);
-      sendPrompt(ctx, active, focusContinuation(active.prompt));
+      continueTask(ctx, active, focusContinuation(active.prompt));
       return;
     }
 
@@ -316,7 +402,7 @@ export default function taskExtension(
       const decision = await active.checker.evaluate(active.controller.signal);
       if (task !== active) return;
       if (decision.complete) {
-        stop(
+        finish(
           ctx,
           active,
           `Task goal: independently verified after ${active.runs} run(s)`,
@@ -324,11 +410,11 @@ export default function taskExtension(
         return;
       }
       active.phase = "working";
-      setWorkingStatus(ctx, active, active.runs + 1);
-      sendPrompt(
+      continueTask(
         ctx,
         active,
         goalContinuation(active.prompt, decision.feedback),
+        decision.checklist,
       );
     } catch (error) {
       if (task === active)
@@ -341,33 +427,277 @@ export default function taskExtension(
     }
   };
 
+  const ownsRound = (active: ActiveTask, round: WorkRound) =>
+    task === active && active.round === round && round.evaluation !== "started";
+
+  const waitForWatchers = (ctx: ExtensionContext, active: ActiveTask) => {
+    if (!canWait(ctx)) return false;
+    let pending = false;
+    // The watcher replies synchronously if it is loaded in this session.
+    pi.events.emit("watcher-await:has-pending-work", (reply: boolean) => {
+      pending ||= reply;
+    });
+    if (!pending) return false;
+    // Watcher notices wake Pi. Let that run settle before checking again; do
+    // not start a window or renew any already-established deadline here.
+    disarm(active.round);
+    const phase = "waiting for watcher jobs";
+    if (active.kind === "goal") reviewerStatus(ctx, phase);
+    else setStatus(ctx, `↻ task ${active.kind} ${phase}`);
+    return true;
+  };
+
+  const requestEvaluation = (round: WorkRound) => {
+    round.evaluation = "requested";
+    disarm(round);
+  };
+
+  const failTask = (
+    ctx: ExtensionContext,
+    active: ActiveTask,
+    error: unknown,
+  ) => {
+    try {
+      stop(
+        ctx,
+        active,
+        `Task ${active.kind}: ${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+    } catch {
+      // A bare SDK session can invalidate the UI context without a shutdown event.
+      // stop() has already discarded the task and disposed its resources.
+    }
+  };
+
+  function arm(
+    ctx: ExtensionContext,
+    active: ActiveTask,
+    round: WorkRound,
+    delay: number,
+  ) {
+    disarm(round);
+    const timer = setTimeout(
+      () => {
+        // The handle distinguishes successive schedules in the same round.
+        if (!ownsRound(active, round) || round.timer !== timer) return;
+        round.timer = undefined;
+        try {
+          void onWaitTimer(ctx, active, round);
+        } catch (error) {
+          failTask(ctx, active, error);
+        }
+      },
+      Math.max(0, Math.ceil(delay)),
+    ).unref();
+    round.timer = timer;
+  }
+
+  function startEvaluation(
+    ctx: ExtensionContext,
+    active: ActiveTask,
+    round: WorkRound,
+  ) {
+    if (!ownsRound(active, round)) return;
+    requestEvaluation(round);
+    if (!ctx.isIdle()) {
+      // A run will settle; manual compaction and failed preflight may not emit
+      // agent_settled, so also recheck idle without moving the deadline.
+      arm(ctx, active, round, IDLE_RECHECK_MS);
+      return;
+    }
+    // Claim synchronously before the verifier/compaction/reviewer can yield.
+    round.evaluation = "started";
+    const evaluation = evaluateTask(ctx, active).catch((error) =>
+      failTask(ctx, active, error),
+    );
+    // Don't hold up Pi's input and /task cancel during an interactive goal review.
+    if (active.kind === "goal" && ctx.hasUI) return;
+    return evaluation;
+  }
+
+  function onWaitTimer(
+    ctx: ExtensionContext,
+    active: ActiveTask,
+    round: WorkRound,
+  ) {
+    if (waitForWatchers(ctx, active)) return;
+    const window = round.window;
+    const now = performance.now();
+    if (round.evaluation === "requested" || (window && now >= window.dueAt))
+      return startEvaluation(ctx, active, round);
+    if (!window) return;
+    if (!ctx.isIdle()) {
+      arm(ctx, active, round, Math.min(IDLE_RECHECK_MS, window.dueAt - now));
+      return;
+    }
+    if (!window.reminded && now >= window.remindAt) {
+      window.reminded = true;
+      // Arm the fallback before asking Pi to wake. A failed delivery or a
+      // reminder with no response must still lead to evaluation.
+      arm(ctx, active, round, window.dueAt - now);
+      const remaining = maxExtensions - round.extensions;
+      pi.sendMessage(
+        {
+          customType: REMINDER_TYPE,
+          display: true,
+          content: [
+            `The active /task is waiting. Evaluation is due in ${Math.ceil((window.dueAt - now) / 1000)}s.`,
+            "If ready for evaluation, call task_evaluate().",
+            remaining > 0
+              ? `If you're still waiting on background work, call task_extend() once to renew the wait (${remaining} remaining this round).`
+              : "No wait extensions remain this round.",
+          ].join(" "),
+        },
+        { triggerTurn: true },
+      );
+      return;
+    }
+    arm(
+      ctx,
+      active,
+      round,
+      (window.reminded ? window.dueAt : window.remindAt) - now,
+    );
+  }
+
+  pi.registerTool({
+    name: EVALUATE_TOOL,
+    label: "Evaluate task",
+    exposure: "model-only",
+    description:
+      "Request evaluation of the active /task at idle, after any pending watcher jobs and their results have been handled. This does not declare the task complete.",
+    parameters: NO_PARAMETERS,
+    async execute() {
+      const round = task?.round;
+      if (!round || round.evaluation === "started")
+        throw new Error("There is no active task work round to evaluate.");
+      requestEvaluation(round);
+      return {
+        content: [
+          {
+            type: "text",
+            text: "Evaluation requested for when Pi settles without pending watcher work.",
+          },
+        ],
+        details: undefined,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: EXTEND_TOOL,
+    label: "Extend task wait",
+    exposure: "model-only",
+    description:
+      "Renew the active /task's fixed wait window once after a task reminder if background work is still pending. Takes no arguments.",
+    parameters: NO_PARAMETERS,
+    async execute() {
+      const round = task?.round;
+      const now = performance.now();
+      if (!round || round.evaluation !== "open")
+        throw new Error("There is no active task wait to extend.");
+      if (round.extensions >= maxExtensions)
+        throw new Error("No wait extensions remain this round.");
+      if (!round.window?.reminded || now >= round.window.dueAt)
+        throw new Error(
+          "Extend only after a task reminder and before its deadline.",
+        );
+      round.extensions += 1;
+      disarm(round);
+      round.window = newWindow(now);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Wait renewed for ${(1.5 * waitMs) / 1000}s. ${maxExtensions - round.extensions} extension(s) remaining this round.`,
+          },
+        ],
+        details: undefined,
+      };
+    },
+  });
+
+  pi.on("before_agent_start", (event, ctx) => {
+    const tools = event.systemPromptOptions.selectedTools.filter(
+      (name) => name !== EVALUATE_TOOL && name !== EXTEND_TOOL,
+    );
+    const round = task?.round;
+    if (canWait(ctx) && round?.evaluation === "open") {
+      tools.push(EVALUATE_TOOL);
+      if (round.extensions < maxExtensions) tools.push(EXTEND_TOOL);
+      event.systemPromptOptions.sections.task =
+        "An active /task has an independent outcome check. Call task_evaluate when your work is ready for that check. If background work is still pending, end your run without calling task_evaluate so completion can wake you. Task automatically waits for watcher_await jobs and their results. If a task reminder arrives and you're still waiting on other background work, use task_extend if available.";
+    }
+    event.systemPromptOptions.selectedTools = tools;
+  });
+
+  pi.on("agent_start", (_event, ctx) => {
+    const active = task;
+    const round = active?.round;
+    if (!active || !round || !ownsRound(active, round)) return;
+    // Keep the timestamps (and extension budget) across all wake-ups, including
+    // the reminder's own run. agent_settled checks them before rearming.
+    disarm(round);
+    setWorkingStatus(ctx, active, active.runs + 1);
+  });
+
   pi.on("agent_settled", (event, ctx) => {
     const active = task;
-    // Ignore incidental chat runs during planning and serialize verification
-    // across runs, including when chat finishes during a checker operation.
-    if (
-      !active ||
-      active.settling ||
-      (active.kind === "goal" && active.phase === "planning")
-    )
+    if (!active || (active.kind === "goal" && active.phase === "planning"))
       return;
-    if (!event.aborted && active.pendingPrompt !== undefined) {
+    const round = active.round;
+    if (round?.evaluation === "started" || waitForWatchers(ctx, active)) return;
+    if (
+      round &&
+      (round.evaluation === "requested" ||
+        (round.window && performance.now() >= round.window.dueAt))
+    )
+      return startEvaluation(ctx, active, round);
+    if (event.aborted) {
+      // A run interruption is not task cancellation. Resume without checking
+      // partial work unless a request/deadline already committed us to check.
+      notify(
+        ctx,
+        `Task ${active.kind}: agent run interrupted; resuming. Use /task cancel to cancel the task.`,
+        "warning",
+      );
+      setWorkingStatus(ctx, active, active.runs + 1);
+      sendPrompt(
+        ctx,
+        active,
+        active.pendingPrompt ?? active.checkpoint.lastPrompt,
+      );
+      return;
+    }
+    if (active.pendingPrompt !== undefined) {
       sendPrompt(ctx, active, active.pendingPrompt);
       return;
     }
-    active.settling = true;
-    const settling = settleTask(ctx, active, event.aborted).finally(() => {
-      active.settling = false;
-    });
-    // Pi defers prompt/command input until agent_settled handlers finish. Let
-    // interactive/RPC sessions accept chat and /task cancel during review.
-    if (active.kind === "goal" && ctx.hasUI) {
-      void settling.catch((error) => {
-        stop(ctx, active, `Task goal: ${String(error)}`, "error");
-      });
-      return;
-    }
-    return settling;
+    if (!round) return;
+    if (!canWait(ctx)) return startEvaluation(ctx, active, round);
+
+    const window = (round.window ??= newWindow());
+    const phase = `waiting (${runLabel(active, active.runs + 1)})`;
+    if (active.kind === "goal") reviewerStatus(ctx, phase);
+    else setStatus(ctx, `↻ task ${active.kind} ${phase}`);
+    arm(
+      ctx,
+      active,
+      round,
+      (window.reminded ? window.dueAt : window.remindAt) - performance.now(),
+    );
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    configuration = undefined;
+    if (task)
+      stop(
+        ctx,
+        task,
+        `Task ${task.kind}: cancelled because the session branch changed`,
+        "warning",
+      );
   });
 
   pi.on("session_shutdown", () => {
@@ -395,67 +725,116 @@ export default function taskExtension(
     handler: (ctx) => showReviewer(ctx),
   });
 
-  const startTask = (request: TaskRequest, ctx: ExtensionContext) => {
-    const active = makeTask(request);
+  const startTask = (ctx: ExtensionContext, request?: TaskRequest) => {
+    const store = new TaskCheckpointStore(ctx.cwd);
+    const resuming = request === undefined;
+    let checkpoint: TaskCheckpoint;
+    try {
+      if (request === undefined) {
+        const saved = store.read();
+        if (!saved) {
+          notify(
+            ctx,
+            "Task: no unfinished task to resume in this workspace.",
+            "warning",
+          );
+          return;
+        }
+        checkpoint = { ...saved, id: randomUUID() };
+      } else {
+        const { kind, prompt } = request;
+        let savedRequest: TaskCheckpoint["request"];
+        if (kind === "goal") {
+          const model = request.reviewer?.model ?? ctx.model;
+          if (!model) {
+            notify(ctx, "Task goal: no active model is available", "error");
+            return;
+          }
+          savedRequest = {
+            kind,
+            prompt,
+            reviewer: {
+              model: { provider: model.provider, id: model.id },
+              thinkingLevel: request.reviewer
+                ? request.reviewer.thinkingLevel
+                : ctx.thinkingLevel,
+            },
+          };
+        } else if (kind === "oracle") {
+          savedRequest = { kind, prompt, verify: request.verify! };
+        } else {
+          savedRequest = { kind, prompt, limit: request.limit };
+        }
+        checkpoint = {
+          version: 1,
+          id: randomUUID(),
+          request: savedRequest,
+          runs: 0,
+          lastPrompt: prompt,
+        };
+      }
+      // Save even before goal planning or prompt delivery: either can be interrupted.
+      store.save(checkpoint);
+    } catch (error) {
+      notify(
+        ctx,
+        `Task: could not ${resuming ? "load or claim" : "save"} the task checkpoint — ${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+      return;
+    }
+
+    const active = makeTask(checkpoint, store);
     task = active;
+    if (resuming)
+      notify(ctx, `Task ${active.kind}: resuming. Use /task cancel to cancel.`);
 
-    if (active.kind === "oracle") {
+    if (active.kind !== "goal") {
+      if (!resuming) {
+        const detail =
+          active.kind === "oracle"
+            ? ` (verify: ${active.verify})`
+            : active.limit
+              ? ` (limit ${active.limit} runs)`
+              : "";
+        notify(
+          ctx,
+          `Task ${active.kind}: starting${detail}. Use /task cancel to cancel.`,
+        );
+      }
+      setWorkingStatus(ctx, active, active.runs + 1);
+      sendPrompt(ctx, active, checkpoint.lastPrompt);
+      return;
+    }
+
+    const { reviewer } = active;
+    if (!checkpoint.checklist)
       notify(
         ctx,
-        `Task oracle: starting (verify: ${active.verify}). Use /task cancel to cancel.`,
+        `Task goal: ${modelLabel(reviewer.model)} will create an independent verification checklist before implementation starts. Use /task cancel to cancel.`,
       );
-      setWorkingStatus(ctx, active, 1);
-      sendPrompt(ctx, active, active.prompt);
-      return;
-    }
-
-    if (active.kind === "focus") {
-      notify(
-        ctx,
-        `Task focus: starting${active.limit ? ` (limit ${active.limit} runs)` : ""}. Use /task cancel to cancel.`,
-      );
-      setWorkingStatus(ctx, active, 1);
-      sendPrompt(ctx, active, active.prompt);
-      return;
-    }
-
-    if (!ctx.model) {
-      stop(ctx, active, "Task goal: no active model is available", "error");
-      return;
-    }
-
-    const reviewer = request.reviewer ?? {
-      model: ctx.model,
-      thinkingLevel: ctx.thinkingLevel,
-    };
-    notify(
-      ctx,
-      `Task goal: ${modelLabel(reviewer.model)} will create an independent verification checklist before implementation starts. Use /task cancel to cancel.`,
-    );
-    reviewerStatus(ctx, "planning");
+    reviewerStatus(ctx, checkpoint.checklist ? "restoring" : "planning");
     active.display = createGoalStreamDisplay(ctx);
-    const planning = startReviewer(ctx, active, reviewer);
-    // Return control to the interactive input loop immediately. In
-    // non-interactive modes keep the caller alive while planning runs.
-    if (!ctx.hasUI) return planning;
-    void planning;
+    const setup = startReviewer(ctx, active);
+    // Keep interactive input available while the reviewer is being prepared.
+    if (!ctx.hasUI) return setup;
+    void setup;
   };
 
-  const startReviewer = async (
-    ctx: ExtensionContext,
-    active: GoalTask,
-    { model, thinkingLevel }: NonNullable<TaskRequest["reviewer"]>,
-  ) => {
+  const startReviewer = async (ctx: ExtensionContext, active: GoalTask) => {
+    const { model, thinkingLevel } = active.reviewer;
     try {
       const launchArgs =
         options.launchArgs ??
         inheritedArgs(launchArgv, launchCwd, model.provider, startupProvider);
+      const { checklist, lastPrompt } = active.checkpoint;
       const checker = await goalCheckerFactory({
         cwd: ctx.cwd,
         prompt: active.prompt,
         model: { provider: model.provider, id: model.id },
         thinkingLevel,
         projectTrusted: ctx.isProjectTrusted(),
+        checklist,
         launchArgs,
         onUpdate: (update) => active.display?.update(update),
       });
@@ -464,11 +843,20 @@ export default function taskExtension(
         return;
       }
       active.checker = checker;
-      await checker.initialize(active.controller.signal);
-      if (task !== active) return;
+      if (checklist === undefined) {
+        const initialized = await checker.initialize(active.controller.signal);
+        if (task !== active) return;
+        saveProgress(active, { checklist: initialized });
+      } else {
+        active.display?.update({
+          phase: "evaluation",
+          type: "checklist",
+          text: checklist.trim(),
+        });
+      }
       active.phase = "working";
-      setWorkingStatus(ctx, active, 1);
-      sendPrompt(ctx, active, active.prompt);
+      setWorkingStatus(ctx, active, active.runs + 1);
+      sendPrompt(ctx, active, lastPrompt);
     } catch (error) {
       if (task === active)
         stop(
@@ -494,6 +882,10 @@ export default function taskExtension(
           value: "cancel",
           description: "Cancel the active task and its reviewer or verifier",
         },
+        {
+          value: "resume",
+          description: "Resume the last unfinished task in this workspace",
+        },
         { value: "--help", description: "Show task usage and flags" },
       ]
         .filter(({ value }) => value.startsWith(prefix))
@@ -507,7 +899,11 @@ export default function taskExtension(
           return;
         }
         const active = task;
-        stop(ctx, active, `Task ${active.kind}: cancelled`);
+        stop(
+          ctx,
+          active,
+          `Task ${active.kind}: cancelled. Use /task resume to continue.`,
+        );
         if (!ctx.isIdle()) ctx.abort();
         return;
       }
@@ -527,6 +923,7 @@ export default function taskExtension(
         notify(ctx, "Task: configuration is already open.", "warning");
         return;
       }
+      if (command === "resume") return startTask(ctx);
       if (!command || command === "configure") {
         if (!ctx.hasUI) return;
         const wizard = (configuration = {});
@@ -537,7 +934,7 @@ export default function taskExtension(
         } finally {
           if (configuration === wizard) configuration = undefined;
         }
-        if (request) await startTask(request, ctx);
+        if (request) await startTask(ctx, request);
         return;
       }
 
@@ -546,7 +943,7 @@ export default function taskExtension(
         notify(ctx, `Task: ${parsed.error}\n\n${USAGE}`, "warning");
         return;
       }
-      await startTask(parsed.value, ctx);
+      await startTask(ctx, parsed.value);
     },
   });
 }
