@@ -196,7 +196,7 @@ export async function configureTask(
     return;
   }
 
-  // Pi Web supports input dialogs but not the multiline editor.
+  // Some RPC clients support input dialogs but not the multiline editor.
   const prompt = (
     ctx.mode === "rpc"
       ? await ui.input("Baseline prompt")
