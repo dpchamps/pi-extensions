@@ -14,7 +14,7 @@ Adds `/task` with three autonomous task loops: **oracle**, **focus**, and **goal
 /task resume                                         # resume the last unfinished task in this workspace
 ```
 
-`/task` with no arguments opens the same setup as `/task configure`. It asks for the task type, then the reviewer model and thinking level (goal), verification command (oracle), or optional run limit (focus). Enter the baseline prompt in a multiline editor and confirm the summary to start. Nothing runs until you confirm, and the choices apply only to that task. For goal tasks, use **Same as session** or search Pi's available models by provider or model ID. The thinking-level picker shows only levels supported by the selected model. The main session's model and thinking level don't change.
+`/task` with no arguments opens the same setup as `/task configure`. It asks for the task type, then the reviewer model and thinking level (goal), verification command (oracle), or optional run limit (focus). Enter the baseline prompt in the terminal's multiline editor or an RPC input dialog (including Pi Web), then confirm the summary to start. Nothing runs until you confirm, and the choices apply only to that task. For goal tasks, use **Same as session** or search Pi's available models by provider or model ID. The thinking-level picker shows only levels supported by the selected model. The main session's model and thinking level don't change.
 
 The canonical type flag is `--type oracle|focus|goal`. The convenience flags `--oracle`, `--focus`, and `--goal` are equivalent. `--kind` is accepted as an alias for `--type`.
 

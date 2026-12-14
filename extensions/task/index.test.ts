@@ -321,7 +321,7 @@ describe("/task configure", () => {
     );
   });
 
-  it("keeps the session model available in the RPC picker", async () => {
+  it("accepts a goal via RPC input with the session model", async () => {
     const goalCheckerFactory = vi.fn(() => fakeChecker());
     const harness = createHarness({ launchArgs: [], goalCheckerFactory });
     Object.assign(harness.context, { mode: "rpc" });
@@ -329,9 +329,15 @@ describe("/task configure", () => {
       .mockImplementationOnce(choose("goal"))
       .mockResolvedValueOnce("Same as session (test/model)")
       .mockImplementationOnce(choose("low"));
-    harness.editor.mockResolvedValue("Goal prompt");
+    harness.input.mockResolvedValue("  Goal prompt  ");
     harness.confirm.mockResolvedValue(true);
     await harness.command("configure");
+    expect(harness.input).toHaveBeenCalledWith("Baseline prompt");
+    expect(harness.editor).not.toHaveBeenCalled();
+    expect(harness.confirm).toHaveBeenCalledWith(
+      "Start this task?",
+      expect.stringMatching(/\n\nGoal prompt$/),
+    );
     expect(harness.select).toHaveBeenNthCalledWith(2, "Goal reviewer model", [
       "Same as session (test/model)",
       "another/reviewer",
@@ -361,7 +367,7 @@ describe("/task configure", () => {
       "Goal reviewer thinking level",
       ["off — No reasoning"],
     );
-    expect(harness.editor).not.toHaveBeenCalled();
+    expect(harness.input).not.toHaveBeenCalled();
     expect(goalCheckerFactory).not.toHaveBeenCalled();
   });
 });

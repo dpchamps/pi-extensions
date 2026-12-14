@@ -196,7 +196,12 @@ export async function configureTask(
     return;
   }
 
-  const prompt = (await ui.editor("Baseline prompt"))?.trim();
+  // Pi Web supports input dialogs but not the multiline editor.
+  const prompt = (
+    ctx.mode === "rpc"
+      ? await ui.input("Baseline prompt")
+      : await ui.editor("Baseline prompt")
+  )?.trim();
   if (prompt === undefined) return;
   if (!prompt) {
     ui.notify("Task: a baseline prompt is required", "warning");
