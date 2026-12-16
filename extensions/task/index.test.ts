@@ -329,7 +329,7 @@ describe("/task configure", () => {
       .mockImplementationOnce(choose("goal"))
       .mockResolvedValueOnce("Same as session (test/model)")
       .mockImplementationOnce(choose("low"));
-    harness.editor.mockResolvedValue("Goal prompt");
+    harness.input.mockResolvedValue("Goal prompt");
     harness.confirm.mockResolvedValue(true);
     await harness.command("configure");
     expect(harness.select).toHaveBeenNthCalledWith(2, "Goal reviewer model", [
@@ -361,7 +361,7 @@ describe("/task configure", () => {
       "Goal reviewer thinking level",
       ["off — No reasoning"],
     );
-    expect(harness.editor).not.toHaveBeenCalled();
+    expect(harness.input).not.toHaveBeenCalled();
     expect(goalCheckerFactory).not.toHaveBeenCalled();
   });
 });
