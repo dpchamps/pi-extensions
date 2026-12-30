@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import type {
   ExtensionAPI,
@@ -9,6 +10,7 @@ import {
   type ContextMessages,
 } from "../../lib/ensure-context.js";
 import { ensureScratchpadDirectory, scratchpadDirectory } from "./directory.js";
+import { lockScratchpad } from "./lock.js";
 
 export const SCRATCHPAD_MESSAGE_TYPE = "scratchpad";
 
@@ -57,6 +59,24 @@ export default function scratchpad(
   const tempDir = options.tempDir ?? tmpdir();
   let state: ScratchpadState | undefined;
   let pending: ScratchpadNotice | undefined;
+  let lock: FileHandle | undefined;
+  const protect =
+    process.platform === "linux" && process.env.PI_SCRATCHPAD_TMPFILES === "1";
+
+  async function prepare(active: ScratchpadState) {
+    const directory = await ensureScratchpadDirectory(
+      active.sessionId,
+      tempDir,
+    );
+    if (!protect) return;
+    // Context repair may have recreated the directory. Acquire the new lock
+    // before releasing the previous one, even when they refer to one inode.
+    const next = await lockScratchpad(directory);
+    if (state !== active) return next.close();
+    const previous = lock;
+    lock = next;
+    await previous?.close();
+  }
 
   function current(ctx: ExtensionContext): ScratchpadState {
     const sessionId = ctx.sessionManager.getSessionId();
@@ -112,7 +132,7 @@ export default function scratchpad(
     state = undefined;
     pending = undefined;
     const active = current(ctx);
-    await ensureScratchpadDirectory(active.sessionId, tempDir);
+    await prepare(active);
     if (
       !containsDeclaration(
         ctx.sessionManager.buildSessionProjection().messages,
@@ -127,9 +147,12 @@ export default function scratchpad(
     // A pending notice on an abandoned branch must not suppress a new repair.
     pending = undefined;
   });
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", async () => {
     state = undefined;
     pending = undefined;
+    const previous = lock;
+    lock = undefined;
+    await previous?.close();
     // Keep files for /reload, session switches, and later resumption. These are
     // temporary files, not durable storage; OS/manual cleanup may remove them.
   });
@@ -156,7 +179,7 @@ export default function scratchpad(
   ensureContext(pi, {
     present: (messages, ctx) => containsDeclaration(messages, current(ctx)),
     restore: async (messages, ctx) => {
-      await ensureScratchpadDirectory(current(ctx).sessionId, tempDir);
+      await prepare(current(ctx));
       // Restore for THIS request too: a context-only sendMessage during a run is
       // not persisted until turn end, which would otherwise miss this response.
       return [...messages, queueNotice(ctx)];
