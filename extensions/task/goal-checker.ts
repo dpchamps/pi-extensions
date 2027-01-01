@@ -56,7 +56,7 @@ export interface GoalCheckerConfig {
   onUpdate?: (update: GoalCheckerUpdate) => void;
 }
 
-function assistantText(message: unknown): string | undefined {
+function assistantText(message: unknown): string | Error | undefined {
   const candidate = message as
     | {
         role?: string;
@@ -67,7 +67,7 @@ function assistantText(message: unknown): string | undefined {
     | undefined;
   if (candidate?.role !== "assistant") return undefined;
   if (candidate.stopReason === "error")
-    throw new Error(candidate.errorMessage ?? "goal checker model failed");
+    return new Error(candidate.errorMessage ?? "goal checker model failed");
   if (typeof candidate.content === "string") return candidate.content;
   return candidate.content
     ?.filter((part) => part.type === "text")
@@ -186,6 +186,7 @@ async function runChecker(
     let buffer = "";
     let stderr = "";
     let finalText = "";
+    let modelError: Error | undefined;
     let streamedText = false;
     let failure: Error | undefined;
     let escalation: ReturnType<typeof setTimeout> | undefined;
@@ -255,7 +256,10 @@ async function runChecker(
             });
         } else if (event.type === "message_end") {
           const text = assistantText(event.message);
-          if (text !== undefined) {
+          // Pi can recover from an earlier model error in the same process.
+          if (text instanceof Error) modelError = text;
+          else if (text !== undefined) {
+            modelError = undefined;
             finalText = text;
             if (text && !streamedText)
               config.onUpdate?.({ phase, type: "text", text });
@@ -288,6 +292,7 @@ async function runChecker(
       if (buffer.trim()) processLine(buffer);
 
       const diagnostic = stderr ? `\nChecker stderr:\n${stderr}` : "";
+      failure ??= modelError;
       if (failure) {
         reject(new Error(`${failure.message}${diagnostic}`));
         return;
