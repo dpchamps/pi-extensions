@@ -56,7 +56,7 @@ export interface GoalCheckerConfig {
   onUpdate?: (update: GoalCheckerUpdate) => void;
 }
 
-function assistantText(message: unknown): string | undefined {
+function assistantResponse(message: unknown): string | Error | undefined {
   const candidate = message as
     | {
         role?: string;
@@ -67,7 +67,9 @@ function assistantText(message: unknown): string | undefined {
     | undefined;
   if (candidate?.role !== "assistant") return undefined;
   if (candidate.stopReason === "error")
-    throw new Error(candidate.errorMessage ?? "goal checker model failed");
+    return new Error(candidate.errorMessage ?? "goal checker model failed");
+  if (candidate.stopReason === "aborted")
+    return new Error(candidate.errorMessage ?? "goal checker was cancelled");
   if (typeof candidate.content === "string") return candidate.content;
   return candidate.content
     ?.filter((part) => part.type === "text")
@@ -185,7 +187,9 @@ async function runChecker(
 
     let buffer = "";
     let stderr = "";
-    let finalText = "";
+    // A failed assistant turn can be followed by a successful Pi auto-retry.
+    // Only the last assistant response decides the result; process errors stay fatal.
+    let finalResponse: string | Error = "";
     let streamedText = false;
     let failure: Error | undefined;
     let escalation: ReturnType<typeof setTimeout> | undefined;
@@ -210,6 +214,9 @@ async function runChecker(
         const event = JSON.parse(line) as {
           type?: string;
           message?: unknown;
+          attempt?: number;
+          maxAttempts?: number;
+          delayMs?: number;
           toolName?: string;
           toolCallId?: string;
           args?: unknown;
@@ -253,12 +260,18 @@ async function runChecker(
               id: event.toolCallId,
               text,
             });
+        } else if (event.type === "auto_retry_start") {
+          config.onUpdate?.({
+            phase,
+            type: "status",
+            text: `Provider retry ${event.attempt}/${event.maxAttempts} in ${event.delayMs} ms`,
+          });
         } else if (event.type === "message_end") {
-          const text = assistantText(event.message);
-          if (text !== undefined) {
-            finalText = text;
-            if (text && !streamedText)
-              config.onUpdate?.({ phase, type: "text", text });
+          const response = assistantResponse(event.message);
+          if (response !== undefined) {
+            finalResponse = response;
+            if (typeof response === "string" && response && !streamedText)
+              config.onUpdate?.({ phase, type: "text", text: response });
             streamedText = false;
           }
         }
@@ -288,8 +301,10 @@ async function runChecker(
       if (buffer.trim()) processLine(buffer);
 
       const diagnostic = stderr ? `\nChecker stderr:\n${stderr}` : "";
-      if (failure) {
-        reject(new Error(`${failure.message}${diagnostic}`));
+      const error =
+        failure ?? (finalResponse instanceof Error ? finalResponse : undefined);
+      if (error) {
+        reject(new Error(`${error.message}${diagnostic}`));
         return;
       }
       if (code !== 0) {
@@ -300,14 +315,14 @@ async function runChecker(
         );
         return;
       }
-      if (!finalText.trim()) {
+      if (typeof finalResponse !== "string" || !finalResponse.trim()) {
         reject(
           new Error(`goal checker returned no final response${diagnostic}`),
         );
         return;
       }
       config.onUpdate?.({ phase, type: "status", text: "Finished" });
-      resolve(finalText);
+      resolve(finalResponse);
     });
   });
 }

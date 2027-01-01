@@ -51,6 +51,7 @@ interface WaitWindow {
 }
 
 interface WorkRound {
+  agentFailed?: boolean;
   evaluation: "open" | "requested" | "started";
   extensions: number;
   window?: WaitWindow;
@@ -642,12 +643,26 @@ export default function taskExtension(
     setWorkingStatus(ctx, active, active.runs + 1);
   });
 
+  // Unlike agent_end, this reports the outcome after Pi's automatic retries.
+  pi.on("agent_before_settle", (event) => {
+    if (task?.round) task.round.agentFailed = event.outcome === "error";
+  });
+
   pi.on("agent_settled", (event, ctx) => {
     const active = task;
     if (!active || (active.kind === "goal" && active.phase === "planning"))
       return;
     const round = active.round;
     if (round?.evaluation === "started" || waitForWatchers(ctx, active)) return;
+    if (!event.aborted && round?.agentFailed) {
+      stop(
+        ctx,
+        active,
+        `Task ${active.kind}: agent run failed. Use /task resume to retry this round.`,
+        "error",
+      );
+      return;
+    }
     if (
       round &&
       (round.evaluation === "requested" ||

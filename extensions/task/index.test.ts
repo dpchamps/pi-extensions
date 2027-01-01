@@ -808,6 +808,16 @@ describe("/task resume", () => {
 });
 
 describe("task loops", () => {
+  it("preserves the round for resume when Pi settles with an error", async () => {
+    const harness = createHarness();
+    await harness.command("--focus --limit 1 inspect the workspace");
+    await harness.callTool("task_evaluate");
+    await harness.emit("agent_before_settle", { outcome: "error" });
+    await harness.emit("agent_settled", { aborted: false });
+    await harness.command("resume");
+    expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+  });
+
   it("repeats the exact oracle prompt after a non-zero verifier exit", async () => {
     const harness = createHarness({ launchArgs: [] });
     harness.exec
