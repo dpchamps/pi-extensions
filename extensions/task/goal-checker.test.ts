@@ -48,7 +48,6 @@ console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "test-1",
 console.log(JSON.stringify({ type: "tool_execution_update", toolCallId: "test-1", partialResult: { content: [{ type: "text", text: "Tests running…" }] } }));
 console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "test-1", result: { content: [{ type: "text", text: "Tests running…\\n1 failure" }] } }));
 console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "503 Service Unavailable" } }));
-console.log(JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000 }));
 const text = planning
   ? '{"ready":true}'
   : '{"complete":false,"feedback":"The integration test has not passed."}';

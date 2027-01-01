@@ -32,7 +32,7 @@ Examples:
 
 Chat messages are delivered normally and **do not cancel the task**. Use `/task cancel` to cancel the active loop, abort any in-progress verifier or goal checker, and interrupt the main agent if it is running. Interrupting an individual agent run (for example with Escape) resumes the task unless evaluation is already requested or due. Switching session branches, reloading, or closing the session stops the active loop and its timers. A new task cannot start until the current task ends or is cancelled.
 
-Pi retries transient provider failures after 2, 4, and 8 seconds by default. For longer outages, increase `retry.maxRetries` in `~/.pi/agent/settings.json`. This affects all Pi sessions, including goal reviewers. If retries fail, use `/task resume` to retry the unfinished round.
+If Pi exhausts its retries on a transient provider error, `/task` waits for the next backoff delay and lets Pi retry the same turn with a fresh budget once per agent run. With Pi's defaults the delays are 2, 4, 8, 16, 2, 4, and 8 seconds. This also applies to goal reviewers that load the extension. Disabling Pi retries disables this fallback. If retries fail, use `/task resume` to retry the unfinished round.
 
 ## Resuming a task
 

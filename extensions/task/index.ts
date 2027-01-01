@@ -6,6 +6,9 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import * as ai from "@earendil-works/pi-ai";
+import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -177,9 +180,40 @@ export default function taskExtension(
   pi: ExtensionAPI,
   options: TaskOptions = {},
 ): void {
-  // Goal evaluators may inherit the package's extension paths. They should not
-  // expose /task recursively inside the checker process.
-  if (process.env.PI_TASK_GOAL_CHILD === "1") return;
+  const isReviewer = process.env.PI_TASK_GOAL_CHILD === "1";
+  let task: ActiveTask | null = null;
+  let renewed = false;
+
+  // After Pi exhausts its retries, let it retry the same turn with one fresh
+  // budget. Omit only the failed response, as Pi does for its own retries.
+  pi.on("agent_before_settle", async (event, ctx) => {
+    const round = task?.round;
+    if (!isReviewer && (!round || round.evaluation === "started")) return;
+    if (round) round.agentFailed = event.outcome === "error";
+    if (event.outcome !== "error" || renewed || event.continue) return;
+    const entry = event.context.contextEntries.at(-1);
+    if (!entry) return;
+    const message = entry.messages.at(-1);
+    if (message?.role !== "assistant" || ai.isContextOverflow(message)) return;
+    if (!ai.isRetryableAssistantError(message)) return;
+    const settings = SettingsManager.inMemory(pi.getSettings());
+    const policy = settings.getRetrySettings();
+    if (!policy.enabled || policy.maxRetries < 1) return;
+    renewed = true;
+    const signal = task?.controller.signal ?? ctx.signal;
+    const delay = ai.retryDelayMs(policy, policy.maxRetries + 1);
+    await sleep(delay, undefined, { signal }).catch(() => {});
+    if (signal?.aborted) return;
+    const targetId = entry.sourceEntry.id;
+    return {
+      entries: [
+        ...event.entries,
+        { type: "context_edit", targetId, replacement: null },
+      ],
+      continue: true,
+    };
+  });
+  if (isReviewer) return;
 
   const launchCwd = process.cwd();
   const launchArgv = process.argv.slice(2);
@@ -200,7 +234,6 @@ export default function taskExtension(
     reminded: false,
   });
   let startupProvider: string | undefined;
-  let task: ActiveTask | null = null;
   let configuration: object | undefined;
 
   const notify = (
@@ -643,26 +676,19 @@ export default function taskExtension(
     setWorkingStatus(ctx, active, active.runs + 1);
   });
 
-  // Unlike agent_end, this reports the outcome after Pi's automatic retries.
-  pi.on("agent_before_settle", (event) => {
-    if (task?.round) task.round.agentFailed = event.outcome === "error";
-  });
-
   pi.on("agent_settled", (event, ctx) => {
+    renewed = false;
     const active = task;
     if (!active || (active.kind === "goal" && active.phase === "planning"))
       return;
     const round = active.round;
     if (round?.evaluation === "started" || waitForWatchers(ctx, active)) return;
-    if (!event.aborted && round?.agentFailed) {
-      stop(
+    if (!event.aborted && round?.agentFailed)
+      return failTask(
         ctx,
         active,
-        `Task ${active.kind}: agent run failed. Use /task resume to retry this round.`,
-        "error",
+        "agent run failed. Use /task resume to retry.",
       );
-      return;
-    }
     if (
       round &&
       (round.evaluation === "requested" ||
