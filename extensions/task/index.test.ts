@@ -51,7 +51,6 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
   const pendingWatcherWork = vi.fn(() => false);
 
   const pi = {
-    getSettings: () => ({ retry: { baseDelayMs: 1 } }),
     events: {
       emit: (name: string, reply: (pending: boolean) => void) => {
         if (name === "watcher-await:has-pending-work" && pendingWatcherWork())
@@ -142,10 +141,8 @@ function createHarness(options: Parameters<typeof taskExtension>[1] = {}) {
   } as unknown as ExtensionContext;
 
   const emit = async (name: string, event: unknown = {}) => {
-    let result;
     for (const handler of handlers.get(name) ?? [])
-      result = await handler(event, context);
-    return result;
+      await handler(event, context);
   };
 
   const callTool = (name: string) =>
@@ -811,29 +808,6 @@ describe("/task resume", () => {
 });
 
 describe("task loops", () => {
-  it("renews Pi's retries once, then preserves the failed round for resume", async () => {
-    const harness = createHarness();
-    await harness.command("--focus --limit 1 inspect the workspace");
-    await harness.callTool("task_evaluate");
-    const message = {
-      role: "assistant",
-      stopReason: "error",
-      errorMessage: "503",
-    };
-    const failed = { sourceEntry: { id: "failed" }, messages: [message] };
-    const event = {
-      outcome: "error",
-      entries: [],
-      context: { contextEntries: [failed] },
-    };
-    const fail = () => harness.emit("agent_before_settle", event);
-    expect(await fail()).toMatchObject({ continue: true });
-    expect(await fail()).toBeUndefined();
-    await harness.emit("agent_settled", { aborted: false });
-    await harness.command("resume");
-    expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
-  });
-
   it("repeats the exact oracle prompt after a non-zero verifier exit", async () => {
     const harness = createHarness({ launchArgs: [] });
     harness.exec
